@@ -8,7 +8,8 @@ Built around the [FlightAware AeroAPI](https://www.flightaware.com/aeroapi)
 personal plan, so refresh is deliberately lazy and adaptive to keep you inside
 the free monthly credit.
 
-<img width="944" height="468" alt="image" src="https://github.com/user-attachments/assets/dae8a465-e8b9-4bd0-a4df-985bfa0c0344" />
+<img width="1226" height="939" alt="Screenshot 2026-12-08 at 11 17 52 AM" src="https://github.com/user-attachments/assets/ce55cb18-3245-4318-9fd4-74d39a3812bb" />
+
 
 ## Features
 
