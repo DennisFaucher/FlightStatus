@@ -67,11 +67,22 @@ TTL_NEAR = _env_int("REFRESH_NEAR_SECONDS", 21600)
 TTL_SOON = _env_int("REFRESH_SOON_SECONDS", 7200)
 TTL_IMMINENT = _env_int("REFRESH_IMMINENT_SECONDS", 3600)
 TTL_ACTIVE = _env_int("REFRESH_ACTIVE_SECONDS", 600)
+TTL_CRUISE = _env_int("REFRESH_CRUISE_SECONDS", 1800)
 TTL_STALE = _env_int("REFRESH_STALE_SECONDS", 1800)
 TTL_UNKNOWN = _env_int("REFRESH_UNKNOWN_SECONDS", 3600)
+# >48h out there is no live data, only the airline schedule, and /schedules
+# costs roughly four times as much per call as /flights. Schedules also change
+# rarely that far ahead, so poll them less often than live flights.
+TTL_SCHEDULE = _env_int("REFRESH_SCHEDULE_SECONDS", 259200)
+# A lookup that legitimately returns no flight should not be retried every five
+# minutes (that would burn the daily budget on a single bad record).
+TTL_NOT_FOUND = _env_int("REFRESH_NOT_FOUND_SECONDS", 3600)
 AERO_MIN_INTERVAL = _env_int("AEROAPI_MIN_INTERVAL_SECONDS", 7)
 AERO_MAX_DAILY = _env_int("AEROAPI_MAX_DAILY_CALLS", 30)
 WORKER_INTERVAL = 10
+STATION_SEARCH_CACHE_SECONDS = 3600
+STATION_SEARCH_CACHE_MAX = 256
+STATION_SEARCH_MAX_PER_MINUTE = 30
 
 # Consecutive-failure backoff for a single flight (seconds), so one flight that
 # keeps erroring cannot spin the worker every tick.
@@ -89,6 +100,32 @@ WORKER_LOCK_FILE = os.path.join(DATA_DIR, ".worker.lock")
 IDENT_RE = re.compile(r"^[A-Z0-9]{3,8}$")
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
+TRIP_ITEM_FIELDS = {
+    "hotel": (
+        "name", "check_in", "check_out", "address", "confirmation", "phone", "url",
+        "notes",
+    ),
+    "train": (
+        "name", "train_number", "depart_from", "depart_from_id", "arrive_at",
+        "arrive_at_id", "departure_at", "arrival_at", "confirmation", "url",
+        "notes",
+    ),
+    "rental_car": (
+        "name", "pickup_at", "return_at", "pickup_location", "return_location",
+        "confirmation", "phone", "url", "notes",
+    ),
+    "activity": (
+        "name", "provider", "start_at", "end_at", "location", "confirmation",
+        "url", "notes",
+    ),
+    "restaurant": (
+        "name", "reservation_at", "location", "confirmation", "phone", "url",
+        "notes",
+    ),
+    "other": ("name", "start_at", "end_at", "location", "confirmation", "url", "notes"),
+    "flight": ("name", "flight_number", "flight_date", "cc"),
+}
+
 app = Flask(__name__)
 app.secret_key = SECRET_KEY
 app.config.update(
@@ -99,6 +136,9 @@ app.config.update(
 STATE_LOCK = threading.RLock()
 _rate_lock = threading.Lock()
 _last_call_ts = 0.0
+_station_search_cache = {}
+_station_search_requests = []
+_station_search_lock = threading.Lock()
 
 
 # --------------------------------------------------------------------------- #
@@ -115,6 +155,7 @@ def load_store():
     except (FileNotFoundError, json.JSONDecodeError):
         return _empty_store()
     data.setdefault("flights", [])
+    data.setdefault("trips", [])
     data.setdefault("aero_calls", {})
     data.setdefault("aero_limit_notified", {})
     return data
@@ -140,6 +181,18 @@ def _parse_ts(value):
 # --------------------------------------------------------------------------- #
 # Refresh scheduling
 # --------------------------------------------------------------------------- #
+def _is_airborne(data):
+    """True once the flight has left the ground.
+
+    AeroAPI sets `actual_off` at wheels-up; fall back to the status string for
+    providers that only expose a coarse status.
+    """
+    if data.get("actual_off"):
+        return True
+    status = (data.get("status") or "").lower()
+    return any(word in status for word in ("en route", "airborne", "in flight"))
+
+
 def compute_ttl(data, now_ts):
     """Seconds before this flight should be re-queried, or None to stop."""
     if not data:
@@ -155,6 +208,11 @@ def compute_ttl(data, now_ts):
     if now_ts >= dep - 3600:
         if arr and now_ts >= arr:
             return TTL_STALE
+        # On the ground (before departure) gate changes matter, and in the last
+        # hour before arrival the arrival gate/landing alert does too. In
+        # between, during cruise, only the ETA really moves, so poll slowly.
+        if _is_airborne(data) and (arr is None or now_ts < arr - 3600):
+            return TTL_CRUISE
         return TTL_ACTIVE
     if now_ts >= dep - 3 * 3600:
         return TTL_IMMINENT
@@ -162,6 +220,10 @@ def compute_ttl(data, now_ts):
         return TTL_SOON
     if now_ts >= dep - 48 * 3600:
         return TTL_NEAR
+    if data.get("source") == "schedules":
+        # Never let the long schedule interval jump over the live window: wake
+        # up by dep-48h even when that is sooner than the full interval.
+        return max(300, min(TTL_SCHEDULE, int(dep - 48 * 3600 - now_ts)))
     return TTL_FAR
 
 
@@ -170,9 +232,13 @@ def compute_final(data, now_ts):
         return False
     if data.get("cancelled") or data.get("actual_in"):
         return True
-    scheduled_in = _parse_ts(data.get("scheduled_in"))
-    if scheduled_in and now_ts > scheduled_in + 6 * 3600:
-        return True
+    # Stop chasing an actual arrival time three hours after the (possibly
+    # updated) ETA; otherwise a missing actual_in keeps polling for six hours
+    # past the scheduled arrival.
+    arrival = _parse_ts(data.get("estimated_in") or data.get("scheduled_in"))
+    if arrival and now_ts > arrival + 3 * 3600:
+        if not _is_airborne(data) or now_ts > arrival + 12 * 3600:
+            return True
     return False
 
 
@@ -187,7 +253,7 @@ def should_fetch(flight, now_ts):
         return False
     last_fetched = flight.get("last_fetched_ts") or 0
     if not flight.get("data"):
-        return now_ts - (flight.get("last_attempt_ts") or 0) >= 300
+        return now_ts - (flight.get("last_attempt_ts") or 0) >= TTL_NOT_FOUND
     ttl = compute_ttl(flight["data"], now_ts)
     if ttl is None:
         return False
@@ -217,6 +283,68 @@ def _not_found_message(ident, date_str):
         "Double-check the flight number and the departure date "
         "(a flight's date is the local date at its departure airport)."
     )
+
+
+def _valid_date(value):
+    if not value:
+        return True
+    if not DATE_RE.match(value):
+        return False
+    try:
+        datetime.strptime(value, "%Y-%m-%d")
+        return True
+    except ValueError:
+        return False
+
+
+def _trip_owned(store, trip_id, owner):
+    return next(
+        (
+            trip for trip in store.get("trips", [])
+            if trip.get("id") == trip_id and trip.get("owner") == owner
+        ),
+        None,
+    )
+
+
+def _trip_item_payload(payload, current=None):
+    """Validate and normalize a typed itinerary item's fields."""
+    item_type = str(payload.get("type") or (current or {}).get("type") or "").strip()
+    allowed = TRIP_ITEM_FIELDS.get(item_type)
+    if not allowed:
+        return None, "Choose a supported itinerary item type"
+    result = {"type": item_type}
+    for field in allowed:
+        value = payload.get(field, (current or {}).get(field, ""))
+        value = str(value or "").strip()
+        max_length = 5000 if field == "notes" else 500
+        result[field] = value[:max_length]
+    if item_type == "flight":
+        result["name"] = result.get("flight_number", "")
+    if not result.get("name"):
+        return None, "Enter a name for this itinerary item"
+    url = result.get("url", "")
+    if url and not url.lower().startswith(("https://", "http://")):
+        return None, "Links must start with http:// or https://"
+    if item_type == "flight":
+        ident, flight_date, cc, error = _validated_flight_fields(
+            {
+                "ident": result.get("flight_number"),
+                "date": result.get("flight_date"),
+                "cc": result.get("cc"),
+            }
+        )
+        if error:
+            return None, error
+        result.update(
+            {
+                "name": ident,
+                "flight_number": ident,
+                "flight_date": flight_date,
+                "cc": cc or "",
+            }
+        )
+    return result, None
 
 
 def _remember_expected_destination(flight, data):
@@ -405,7 +533,8 @@ def _worker():
                     if store.get("last_prune_date") != today:
                         before = len(store["flights"])
                         store["flights"] = [
-                            f for f in store["flights"] if not f.get("final")
+                            f for f in store["flights"]
+                            if not f.get("final") or f.get("trip_id")
                         ]
                         if len(store["flights"]) != before:
                             changed = True
@@ -623,6 +752,7 @@ def public_flight(flight):
         "id": flight["id"],
         "ident": flight["ident"],
         "date": flight["date"],
+        "trip_id": flight.get("trip_id"),
         "added_at": flight.get("added_at"),
         "last_fetched": flight.get("last_fetched"),
         "error": flight.get("error"),
@@ -641,7 +771,11 @@ def public_flight(flight):
 @app.route("/")
 @login_required
 def index():
-    return render_template("index.html", user=current_user())
+    return render_template(
+        "index.html",
+        user=current_user(),
+        transitland_configured=bool(providers.transitland_key()),
+    )
 
 
 @app.route("/healthz")
@@ -685,6 +819,291 @@ def api_flights():
     )
 
 
+@app.route("/api/stations/search")
+@login_required
+def api_station_search():
+    query = (request.args.get("q") or "").strip()
+    if len(query) < 2 or len(query) > 100 or not providers.transitland_key():
+        return jsonify({"stations": []})
+
+    cache_key = query.casefold()
+    now = time.time()
+    with _station_search_lock:
+        cached = _station_search_cache.get(cache_key)
+        if cached and cached[0] > now:
+            return jsonify({"stations": cached[1]})
+        stale_stations = cached[1] if cached else None
+        _station_search_requests[:] = [
+            request_ts for request_ts in _station_search_requests
+            if request_ts > now - 60
+        ]
+        if len(_station_search_requests) >= STATION_SEARCH_MAX_PER_MINUTE:
+            return jsonify({"error": "Station search rate limit reached", "stations": []}), 429
+        _station_search_requests.append(now)
+
+    try:
+        stations = providers.transitland_station_search(query, limit=8)
+    except providers.ProviderError as exc:
+        log.warning("Transitland station search failed: %s", exc)
+        if stale_stations is not None:
+            return jsonify({"stations": stale_stations, "stale": True})
+        return jsonify({"error": str(exc), "stations": []}), 502
+
+    with _station_search_lock:
+        if len(_station_search_cache) >= STATION_SEARCH_CACHE_MAX:
+            _station_search_cache.pop(next(iter(_station_search_cache)))
+        _station_search_cache[cache_key] = (
+            time.time() + STATION_SEARCH_CACHE_SECONDS,
+            stations,
+        )
+    return jsonify({"stations": stations})
+
+
+@app.route("/api/trips")
+@login_required
+def api_trips():
+    with STATE_LOCK:
+        store = load_store()
+        trips = [
+            {
+                "id": trip["id"],
+                "name": trip.get("name", ""),
+                "destination": trip.get("destination", ""),
+                "start_date": trip.get("start_date", ""),
+                "end_date": trip.get("end_date", ""),
+                "notes": trip.get("notes", ""),
+                "items": trip.get("items", []),
+                "created_at": trip.get("created_at"),
+            }
+            for trip in store.get("trips", [])
+            if trip.get("owner") == current_user()
+        ]
+    trips.sort(key=lambda trip: (trip.get("start_date") or "9999", trip["name"].lower()))
+    return jsonify({"trips": trips})
+
+
+@app.route("/api/trips", methods=["POST"])
+@login_required
+def api_add_trip():
+    payload = request.get_json(silent=True) or {}
+    name = str(payload.get("name") or "").strip()
+    destination = str(payload.get("destination") or "").strip()
+    start_date = str(payload.get("start_date") or "").strip()
+    end_date = str(payload.get("end_date") or "").strip()
+    if not name:
+        return jsonify({"error": "Enter a trip name"}), 400
+    if not _valid_date(start_date) or not _valid_date(end_date):
+        return jsonify({"error": "Enter trip dates in YYYY-MM-DD format"}), 400
+    if start_date and end_date and end_date < start_date:
+        return jsonify({"error": "Trip end date cannot be before its start date"}), 400
+
+    with STATE_LOCK:
+        store = load_store()
+        trip = {
+            "id": uuid.uuid4().hex,
+            "owner": current_user(),
+            "name": name[:120],
+            "destination": destination[:200],
+            "start_date": start_date,
+            "end_date": end_date,
+            "notes": str(payload.get("notes") or "")[:5000],
+            "items": [],
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }
+        store.setdefault("trips", []).append(trip)
+        save_store(store)
+    return jsonify({"trip": {k: v for k, v in trip.items() if k != "owner"}}), 201
+
+
+@app.route("/api/trips/<trip_id>", methods=["PATCH"])
+@login_required
+def api_update_trip(trip_id):
+    payload = request.get_json(silent=True) or {}
+    with STATE_LOCK:
+        store = load_store()
+        trip = _trip_owned(store, trip_id, current_user())
+        if not trip:
+            return jsonify({"error": "Trip not found"}), 404
+        updated = {
+            "name": str(payload.get("name", trip.get("name", "")) or "").strip(),
+            "destination": str(
+                payload.get("destination", trip.get("destination", "")) or ""
+            ).strip(),
+            "start_date": str(payload.get("start_date", trip.get("start_date", "")) or "").strip(),
+            "end_date": str(payload.get("end_date", trip.get("end_date", "")) or "").strip(),
+            "notes": str(payload.get("notes", trip.get("notes", "")) or ""),
+        }
+        if not updated["name"]:
+            return jsonify({"error": "Enter a trip name"}), 400
+        if not _valid_date(updated["start_date"]) or not _valid_date(updated["end_date"]):
+            return jsonify({"error": "Enter trip dates in YYYY-MM-DD format"}), 400
+        if (
+            updated["start_date"]
+            and updated["end_date"]
+            and updated["end_date"] < updated["start_date"]
+        ):
+            return jsonify({"error": "Trip end date cannot be before its start date"}), 400
+        trip.update({key: value[:5000] for key, value in updated.items()})
+        trip["name"] = trip["name"][:120]
+        trip["destination"] = trip["destination"][:200]
+        save_store(store)
+        result = {k: v for k, v in trip.items() if k != "owner"}
+    return jsonify({"trip": result})
+
+
+@app.route("/api/trips/<trip_id>", methods=["DELETE"])
+@login_required
+def api_delete_trip(trip_id):
+    with STATE_LOCK:
+        store = load_store()
+        trip = _trip_owned(store, trip_id, current_user())
+        if not trip:
+            return jsonify({"error": "Trip not found"}), 404
+        store["trips"] = [entry for entry in store.get("trips", []) if entry is not trip]
+        # A trip is only a grouping: removing it must not stop a live flight.
+        for flight in store.get("flights", []):
+            if flight.get("trip_id") == trip_id and flight.get("owner") == current_user():
+                flight.pop("trip_id", None)
+        save_store(store)
+    return jsonify({"ok": True})
+
+
+@app.route("/api/trips/<trip_id>/items", methods=["POST"])
+@login_required
+def api_add_trip_item(trip_id):
+    payload = request.get_json(silent=True) or {}
+    item, error = _trip_item_payload(payload)
+    if error:
+        return jsonify({"error": error}), 400
+    with STATE_LOCK:
+        store = load_store()
+        trip = _trip_owned(store, trip_id, current_user())
+        if not trip:
+            return jsonify({"error": "Trip not found"}), 404
+        if item["type"] == "flight":
+            flight, error, status = _create_tracked_flight(
+                store,
+                current_user(),
+                item["flight_number"],
+                item["flight_date"],
+                item.get("cc"),
+                trip_id,
+            )
+            if error:
+                return jsonify({"error": error}), status
+            item["linked_flight_id"] = flight["id"]
+        item["id"] = uuid.uuid4().hex
+        trip.setdefault("items", []).append(item)
+        save_store(store)
+    return jsonify({"item": item}), 201
+
+
+@app.route("/api/trips/<trip_id>/items/<item_id>", methods=["PUT", "DELETE"])
+@login_required
+def api_trip_item(trip_id, item_id):
+    with STATE_LOCK:
+        store = load_store()
+        trip = _trip_owned(store, trip_id, current_user())
+        if not trip:
+            return jsonify({"error": "Trip not found"}), 404
+        items = trip.setdefault("items", [])
+        index = next((i for i, item in enumerate(items) if item.get("id") == item_id), None)
+        if index is None:
+            return jsonify({"error": "Itinerary item not found"}), 404
+        if request.method == "DELETE":
+            item = items.pop(index)
+            linked_id = item.get("linked_flight_id")
+            if linked_id:
+                store["flights"] = [
+                    flight for flight in store.get("flights", [])
+                    if not (
+                        flight.get("id") == linked_id
+                        and flight.get("owner") == current_user()
+                        and flight.get("trip_id") == trip_id
+                    )
+                ]
+            save_store(store)
+            return jsonify({"ok": True})
+
+        payload = request.get_json(silent=True) or {}
+        item, error = _trip_item_payload(payload, current=items[index])
+        if error:
+            return jsonify({"error": error}), 400
+        previous = items[index]
+        if item["type"] == "flight":
+            linked_id = previous.get("linked_flight_id")
+            if linked_id:
+                linked = next(
+                    (
+                        flight for flight in store.get("flights", [])
+                        if flight.get("id") == linked_id
+                        and flight.get("owner") == current_user()
+                        and flight.get("trip_id") == trip_id
+                    ),
+                    None,
+                )
+                if not linked:
+                    return jsonify({"error": "Linked flight not found"}), 404
+                error, status = _update_tracked_flight(
+                    store,
+                    linked,
+                    item["flight_number"],
+                    item["flight_date"],
+                    item.get("cc"),
+                )
+                if error:
+                    return jsonify({"error": error}), status
+                item["linked_flight_id"] = linked_id
+            else:
+                linked, error, status = _create_tracked_flight(
+                    store,
+                    current_user(),
+                    item["flight_number"],
+                    item["flight_date"],
+                    item.get("cc"),
+                    trip_id,
+                )
+                if error:
+                    return jsonify({"error": error}), status
+                item["linked_flight_id"] = linked["id"]
+        elif previous.get("type") == "flight" and previous.get("linked_flight_id"):
+            return jsonify(
+                {"error": "Remove a tracked flight from the itinerary instead of changing its item type"}
+            ), 400
+        else:
+            item.pop("linked_flight_id", None)
+        item["id"] = item_id
+        items[index] = item
+        save_store(store)
+    return jsonify({"item": item})
+
+
+@app.route("/api/flights/<flight_id>/trip", methods=["POST"])
+@login_required
+def api_assign_flight_trip(flight_id):
+    payload = request.get_json(silent=True) or {}
+    trip_id = str(payload.get("trip_id") or "").strip()
+    with STATE_LOCK:
+        store = load_store()
+        flight = next(
+            (
+                entry for entry in store.get("flights", [])
+                if entry.get("id") == flight_id and entry.get("owner") == current_user()
+            ),
+            None,
+        )
+        if not flight:
+            return jsonify({"error": "Flight not found"}), 404
+        if trip_id and not _trip_owned(store, trip_id, current_user()):
+            return jsonify({"error": "Trip not found"}), 404
+        if trip_id:
+            flight["trip_id"] = trip_id
+        else:
+            flight.pop("trip_id", None)
+        save_store(store)
+    return jsonify({"ok": True, "trip_id": trip_id or None})
+
+
 @app.route("/api/test-email", methods=["POST"])
 @login_required
 def api_test_email():
@@ -715,69 +1134,158 @@ def api_test_email():
     return jsonify({"ok": True, "to": recipient})
 
 
+def _validated_flight_fields(payload):
+    ident = normalize_ident(payload.get("ident"))
+    date_str = str(payload.get("date") or "").strip()
+    if not IDENT_RE.match(ident) or not any(c.isdigit() for c in ident):
+        return None, None, None, "Enter a flight number such as UA123 or UAL123"
+    if not DATE_RE.match(date_str):
+        return None, None, None, "Enter a valid date (YYYY-MM-DD)"
+    try:
+        datetime.strptime(date_str, "%Y-%m-%d")
+    except ValueError:
+        return None, None, None, "Enter a valid date (YYYY-MM-DD)"
+    cc = str(payload.get("cc") or "").strip()[:1000] or None
+    if cc:
+        recipients = [address.strip() for address in cc.split(",")]
+        if len(recipients) > 20 or any(
+            not re.fullmatch(r"[^\s@,]+@[^\s@,]+\.[^\s@,]+", address)
+            for address in recipients
+        ):
+            return None, None, None, "Enter valid CC email addresses separated by commas"
+    return ident, date_str, cc, None
+
+
+def _create_tracked_flight(store, owner, ident, date_str, cc, trip_id=None):
+    if any(
+        flight["ident"] == ident
+        and flight["date"] == date_str
+        and flight.get("owner") == owner
+        for flight in store["flights"]
+    ):
+        return None, "That flight is already tracked", 409
+    if trip_id and not _trip_owned(store, trip_id, owner):
+        return None, "Trip not found", 404
+
+    flight = {
+        "id": uuid.uuid4().hex,
+        "ident": ident,
+        "date": date_str,
+        "owner": owner,
+        "trip_id": trip_id or None,
+        "added_at": datetime.now(timezone.utc).isoformat(),
+        "last_fetched": None,
+        "last_fetched_ts": None,
+        "last_attempt_ts": 0,
+        "final": False,
+        "refresh_requested": True,
+        "data": None,
+        "error": None,
+        "cc": cc,
+    }
+    if providers.aero_key() and _aero_calls_today(store) < AERO_MAX_DAILY:
+        _respect_rate_limit()
+        calls = store.setdefault("aero_calls", {})
+        calls[_today()] = calls.get(_today(), 0) + 1
+        try:
+            data = providers.lookup(ident, date_str)
+        except providers.ProviderError as exc:
+            return None, str(exc), 502
+        if not data:
+            return None, _not_found_message(ident, date_str), 404
+        now_ts = time.time()
+        flight["data"] = data
+        _remember_expected_destination(flight, data)
+        flight["final"] = compute_final(data, now_ts)
+        flight["last_fetched"] = datetime.now(timezone.utc).isoformat()
+        flight["last_fetched_ts"] = now_ts
+        flight["last_attempt_ts"] = now_ts
+        flight["refresh_requested"] = False
+    store["flights"].append(flight)
+    return flight, None, None
+
+
 @app.route("/api/flights", methods=["POST"])
 @login_required
 def api_add_flight():
     payload = request.get_json(silent=True) or {}
-    ident = normalize_ident(payload.get("ident"))
-    date_str = (payload.get("date") or "").strip()
+    ident, date_str, cc, error = _validated_flight_fields(payload)
+    if error:
+        return jsonify({"error": error}), 400
 
-    if not IDENT_RE.match(ident) or not any(c.isdigit() for c in ident):
-        return jsonify({"error": "Enter a flight number such as UA123 or UAL123"}), 400
-    if not DATE_RE.match(date_str):
-        return jsonify({"error": "Enter a valid date (YYYY-MM-DD)"}), 400
-    try:
-        datetime.strptime(date_str, "%Y-%m-%d")
-    except ValueError:
-        return jsonify({"error": "Enter a valid date (YYYY-MM-DD)"}), 400
+    trip_id = str(payload.get("trip_id") or "").strip()
+    with STATE_LOCK:
+        store = load_store()
+        flight, error, status = _create_tracked_flight(
+            store, current_user(), ident, date_str, cc, trip_id
+        )
+        if error:
+            return jsonify({"error": error}), status
+        save_store(store)
+        result = public_flight(flight)
+    return jsonify({"flight": result}), 201
+
+
+def _update_tracked_flight(store, flight, ident, date_str, cc):
+    owner = flight.get("owner")
+    if any(
+        entry["id"] != flight["id"]
+        and entry["ident"] == ident
+        and entry["date"] == date_str
+        and entry.get("owner") == owner
+        for entry in store["flights"]
+    ):
+        return "That flight is already tracked", 409
+
+    changed = (flight["ident"], flight["date"]) != (ident, date_str)
+    flight["ident"] = ident
+    flight["date"] = date_str
+    flight["cc"] = cc
+    if changed:
+        flight.update(
+            {
+                "data": None,
+                "error": None,
+                "final": False,
+                "refresh_requested": True,
+                "last_fetched": None,
+                "last_fetched_ts": None,
+                "last_attempt_ts": 0,
+                "fetch_fail_count": 0,
+                "next_fetch_ts": 0,
+                "expected_destination": None,
+                "alerts": {},
+            }
+        )
+    return None, None
+
+
+@app.route("/api/flights/<flight_id>", methods=["PATCH"])
+@login_required
+def api_update_flight(flight_id):
+    payload = request.get_json(silent=True) or {}
+    ident, date_str, cc, error = _validated_flight_fields(payload)
+    if error:
+        return jsonify({"error": error}), 400
 
     with STATE_LOCK:
         store = load_store()
         current = current_user()
-        for f in store["flights"]:
-            if f["ident"] == ident and f["date"] == date_str and f.get("owner") == current:
-                return jsonify({"error": "That flight is already tracked"}), 409
-        flight = {
-            "id": uuid.uuid4().hex,
-            "ident": ident,
-            "date": date_str,
-            "owner": current_user(),
-            "added_at": datetime.now(timezone.utc).isoformat(),
-            "last_fetched": None,
-            "last_fetched_ts": None,
-            "last_attempt_ts": 0,
-            "final": False,
-            "refresh_requested": True,
-            "data": None,
-            "error": None,
-            "cc": (payload.get("cc") if payload and payload.get("cc") else None),
-        }
-
-        # Verify the flight actually departs on that date before storing it,
-        # so a typo is rejected immediately instead of showing a wrong flight.
-        if providers.aero_key() and _aero_calls_today(store) < AERO_MAX_DAILY:
-            _respect_rate_limit()
-            calls = store.setdefault("aero_calls", {})
-            calls[_today()] = calls.get(_today(), 0) + 1
-            try:
-                data = providers.lookup(ident, date_str)
-            except providers.ProviderError as exc:
-                return jsonify({"error": str(exc)}), 502
-            if not data:
-                return jsonify({"error": _not_found_message(ident, date_str)}), 404
-            now_ts = time.time()
-            flight["data"] = data
-            _remember_expected_destination(flight, data)
-            flight["final"] = compute_final(data, now_ts)
-            flight["last_fetched"] = datetime.now(timezone.utc).isoformat()
-            flight["last_fetched_ts"] = now_ts
-            flight["last_attempt_ts"] = now_ts
-            flight["refresh_requested"] = False
-
-        store["flights"].append(flight)
+        flight = next(
+            (
+                entry for entry in store["flights"]
+                if entry["id"] == flight_id and entry.get("owner") == current
+            ),
+            None,
+        )
+        if not flight:
+            return jsonify({"error": "Flight not found"}), 404
+        error, status = _update_tracked_flight(store, flight, ident, date_str, cc)
+        if error:
+            return jsonify({"error": error}), status
         save_store(store)
         result = public_flight(flight)
-    return jsonify({"flight": result}), 201
+    return jsonify({"flight": result})
 
 
 @app.route("/api/flights/<flight_id>", methods=["DELETE"])

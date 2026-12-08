@@ -3,13 +3,13 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Flight Status</title>
+  <title>Trips · Flight Status</title>
   <link rel="icon" type="image/svg+xml" href="{{ url_for('static', filename='favicon.svg') }}">
-  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}?v=8">
 </head>
-<body>
+<body data-station-search="{{ 'true' if transitland_configured else 'false' }}">
   <header class="topbar">
-    <div class="brand">✈ Flight Status</div>
+    <div class="brand">✈ Flight Status · Travel Ledger</div>
     <div class="topbar-right">
       <span id="usage" class="usage muted"></span>
       <span id="alerts" class="usage muted"></span>
@@ -21,32 +21,52 @@
 
   <main>
     <div id="banner" class="banner hidden"></div>
+    <section class="page-intro">
+      <p class="eyebrow">Your journeys, at a glance</p>
+      <h1>Trips &amp; itinerary</h1>
+      <p class="muted">Keep flights, stays, rail, car hire and the rest of your plans together.</p>
+    </section>
 
-    <form id="add-form" class="add-card" autocomplete="off">
+    <form id="trip-form" class="add-card trip-create" autocomplete="off">
+      <div class="field grow">
+        <label for="trip-name">New trip</label>
+        <input type="text" id="trip-name" name="name" placeholder="e.g. Summer in Ireland" maxlength="120" required>
+      </div>
+      <div class="field grow">
+        <label for="trip-destination">Destination</label>
+        <input type="text" id="trip-destination" name="destination" placeholder="e.g. Dublin">
+      </div>
       <div class="field">
-        <label for="date">Date</label>
-        <input type="date" id="date" name="date" required>
+        <label for="trip-start">From</label>
+        <input type="date" id="trip-start" name="start_date">
       </div>
-      <div class="field grow">
-        <label for="ident">Flight number</label>
-        <input type="text" id="ident" name="ident" placeholder="e.g. UA123 or UAL123"
-               spellcheck="false" autocapitalize="characters" required>
+      <div class="field">
+        <label for="trip-end">To</label>
+        <input type="date" id="trip-end" name="end_date">
       </div>
-      <div class="field grow">
-        <label for="cc">CC (comma separated emails)</label>
-        <input type="text" id="cc" name="cc" placeholder="alice@example.com, bob@example.com"
-               spellcheck="false" autocapitalize="none">
-      </div>
-      <button type="submit" class="primary">Track flight</button>
+      <button type="submit" class="primary">Create trip</button>
     </form>
     <div id="message" class="message hidden"></div>
 
-    <section id="flights" class="flights"></section>
-    <div id="empty" class="empty hidden">
-      <p>No flights tracked yet. Add a flight number and date above.</p>
+    <section class="section-heading">
+      <h2>Your trips</h2>
+      <span class="section-rule"></span>
+    </section>
+    <section id="trips" class="trips"></section>
+    <div id="trips-empty" class="empty hidden">
+      <p>No trips yet. Create one above, then add the details of your itinerary.</p>
+    </div>
+
+    <section class="section-heading unassigned-heading">
+      <h2>Unassigned flights</h2>
+      <span class="section-rule"></span>
+    </section>
+    <section id="unassigned-flights" class="flights"></section>
+    <div id="flights-empty" class="empty hidden">
+      <p>No unassigned flights. Track a flight to keep its live status and alerts, then add it to a trip.</p>
     </div>
   </main>
 
-  <script src="{{ url_for('static', filename='app.js') }}"></script>
+  <script src="{{ url_for('static', filename='app.js') }}?v=8"></script>
 </body>
 </html>

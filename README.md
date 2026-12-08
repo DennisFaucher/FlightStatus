@@ -1,8 +1,8 @@
 # Flight Status
 
-A small self-hosted flight tracker. Add a flight number and a date, and the app
-keeps an eye on it — live departure/arrival times, terminals and gates — and
-emails you (and the people you share it with) when anything changes.
+A small self-hosted trip planner and flight tracker. Group flights, stays and
+other travel arrangements into trips, while tracked flights continue to show
+live departure/arrival times, terminals and gates, with email alerts for changes.
 
 Built around the [FlightAware AeroAPI](https://www.flightaware.com/aeroapi)
 personal plan, so refresh is deliberately lazy and adaptive to keep you inside
@@ -12,6 +12,18 @@ the free monthly credit.
 
 ## Features
 
+- **Trip itineraries** — group tracked flights with hotels, trains, rental cars,
+  activities, restaurant reservations and flexible "other" entries.
+- **Type-specific booking details** — dates/times, locations, confirmation
+  references, links, and notes for each kind of item.
+- **Train station suggestions** — optional Transitland-powered suggestions for
+  departure and arrival stations, with manual entry still available. Search
+  results prioritize exact station-name matches over broad full-text matches,
+  so typing `South Station` surfaces Boston's South Station before unrelated
+  stops that mention "south" or "station". The provider returns state/province
+  context, not city names.
+- **Per-user trips** — trips and itinerary entries are private to the account
+  that created them; existing flights remain unassigned until placed in a trip.
 - **Track any flight by number and date** — IATA (`EI136`) or ICAO (`EIN136`)
   idents, resolved to the right leg and codeshare automatically.
 - **Live details** — scheduled/estimated/actual departure and arrival times,
@@ -52,6 +64,31 @@ Dates are interpreted as the **local date at the departure airport** — the way
 passenger thinks about "the flight on the 16th" — even though the upstream APIs
 key their windows by UTC.
 
+## Trips and itinerary items
+
+Create a trip with a name, destination and optional dates. Add live-tracked
+flights, hotel/stay, train, rental-car, activity/event, restaurant or other
+items to its itinerary. Choosing **Flight** in **Add itinerary item** creates a
+tracked flight linked to that trip; its live details show the origin,
+destination, local departure and arrival times, and whether each is early, on
+time or delayed. Status, gates and alerts work like any other tracked flight.
+Removing the Flight item also stops tracking it. Other
+types have fields suited to their booking (for example, hotel check-in/out or
+train stations and departure/arrival times), plus optional confirmation details,
+links and notes. If `TRANSITLAND_API_KEY` is configured, train station fields
+offer debounced name suggestions; selecting a match also saves its station ID.
+You can always enter a station manually if the service has no match.
+
+Tracked flights remain managed by AeroAPI and keep their existing notifications.
+Use the trip selector on a flight to add it to a trip or move it elsewhere.
+Flights already in the app are shown as unassigned after the upgrade; they are
+not automatically grouped. Completed flights linked to trips stay in the
+itinerary as trip history. Deleting a trip deletes its manual itinerary entries
+but keeps its tracked flights, which return to the unassigned list.
+
+There is no email-import or booking-provider sync in this version; itinerary
+details are entered manually.
+
 ## Quick start
 
 Requires Docker and Docker Compose.
@@ -78,8 +115,9 @@ disable email alerts entirely.
 | --- | --- | --- |
 | `AEROAPI_KEY` | — | FlightAware AeroAPI key (primary data source). |
 | `AIRFRAMES_API_KEY` | — | Optional airframes.io key for the fallback source. |
+| `TRANSITLAND_API_KEY` | — | Optional Transitland key for train-station autocomplete. |
 | `SECRET_KEY` | — | Signs the session cookie. Use a long random string. |
-| `REFRESH_*_SECONDS` | various | Adaptive refresh intervals by how close the flight is. |
+| `REFRESH_*_SECONDS` | various | Adaptive refresh intervals by how close the flight is (see `.env.example`; includes separate `REFRESH_CRUISE_SECONDS`, `REFRESH_SCHEDULE_SECONDS` and `REFRESH_NOT_FOUND_SECONDS`). |
 | `AEROAPI_MIN_INTERVAL_SECONDS` | `7` | Minimum gap between two AeroAPI calls. |
 | `AEROAPI_MAX_DAILY_CALLS` | `30` | Hard daily call cap (UTC day); protects your credit. |
 | `MAIL_HOST` | — | SMTP host; blank disables alerts. |
@@ -128,6 +166,12 @@ The personal AeroAPI plan includes a $5/month credit and a limit of 10 queries
 per minute. This app keeps you inside that:
 
 - Adaptive per-flight refresh intervals (far flights are queried rarely).
+- Slower polling during cruise: once airborne, only the ETA moves, so the app
+  polls every `REFRESH_CRUISE_SECONDS` until the final hour before arrival, when
+  it speeds back up to catch the arrival gate and landing.
+- Schedule-only flights (more than ~2 days out) poll less often
+  (`REFRESH_SCHEDULE_SECONDS`), because `/schedules` costs roughly four times as
+  much per call as `/flights` and schedules rarely change weeks ahead.
 - A minimum interval between calls (`AEROAPI_MIN_INTERVAL_SECONDS`).
 - A hard daily cap (`AEROAPI_MAX_DAILY_CALLS`); when reached, the app stops
   calling for the rest of the UTC day and emails the admin once.
@@ -144,15 +188,22 @@ the app uses the airline schedule endpoint, which provides times but not gates.
 | `GET` | `/healthz` | Liveness probe → `{"status":"ok"}`. |
 | `GET` | `/api/flights` | List your flights + current data (only flights you added). |
 | `POST` | `/api/flights` | Add a flight (`{"ident": "...", "date": "YYYY-MM-DD", "cc": "a@b.com,c@d.com"}`). |
+| `PATCH` | `/api/flights/<id>` | Edit a tracked flight's number, departure date, or CC recipients (owner only; changing its identity schedules a fresh lookup). |
 | `DELETE` | `/api/flights/<id>` | Stop tracking a flight (owner only; 404 if not yours). |
 | `POST` | `/api/flights/<id>/refresh` | Force an immediate refresh (owner only; 403 if not yours). |
+| `POST` | `/api/flights/<id>/trip` | Assign a tracked flight to one of your trips (`{"trip_id":"..."}`; empty ID unassigns). |
+| `GET`, `POST` | `/api/trips` | List your trips or create a trip. |
+| `PATCH`, `DELETE` | `/api/trips/<id>` | Update or delete one of your trips. Deleting unassigns, but does not remove, its tracked flights. |
+| `POST` | `/api/trips/<id>/items` | Add a typed itinerary item to a trip. |
+| `PUT`, `DELETE` | `/api/trips/<id>/items/<item_id>` | Update or remove one of your trip's itinerary items. |
+| `GET` | `/api/stations/search?q=<text>` | Search train stations for the signed-in user (requires `TRANSITLAND_API_KEY`; cache misses are limited to 30 requests per minute per app process). |
 | `POST` | `/api/test-email` | Send a test alert email. |
 
 ## Project layout
 
 ```
 app.py             Flask app: auth, storage, refresh worker, API, alerts wiring
-providers.py       Data sources (AeroAPI + airframes.io) and normalisation
+providers.py       Data sources (AeroAPI, airframes.io + Transitland) and normalisation
 alerts.py          Change detection and email rendering
 mailer.py          SMTP sending
 templates/         index.html, login.html

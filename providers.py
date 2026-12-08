@@ -29,6 +29,7 @@ log = logging.getLogger("flightstatus.providers")
 
 AERO_BASE = "https://aeroapi.flightaware.com/aeroapi"
 AIRFRAMES_BASE = "https://api.airframes.io/v1"
+TRANSITLAND_BASE = "https://transit.land/api/v2/rest"
 HTTP_TIMEOUT = 25
 
 IDENT_RE = re.compile(r"^([A-Z]{2,3})\s*(\d{1,4})$")
@@ -44,6 +45,10 @@ def aero_key():
 
 def airframes_key():
     return (os.environ.get("AIRFRAMES_API_KEY") or "").strip()
+
+
+def transitland_key():
+    return (os.environ.get("TRANSITLAND_API_KEY") or "").strip()
 
 
 # --------------------------------------------------------------------------- #
@@ -435,6 +440,111 @@ def airframes_lookup(ident, date_str):
     except (ProviderError, requests.RequestException, ValueError):
         detail = match
     return _map_airframes(detail if isinstance(detail, dict) else match)
+
+
+def transitland_station_search(query, limit=8):
+    """Search Transitland for matching rail stations and platform stops."""
+    key = transitland_key()
+    if not key:
+        raise ProviderError("TRANSITLAND_API_KEY is not configured")
+    try:
+        resp = requests.get(
+            f"{TRANSITLAND_BASE}/stops",
+            params={
+                "search": query,
+                "served_by_route_types": 2,
+                "limit": max(100, limit * 12),
+            },
+            headers={
+                "apikey": key,
+                "Accept": "application/json",
+                "User-Agent": "FlightStatus/1.0 (self-hosted trip itinerary)",
+            },
+            timeout=(2, 4),
+        )
+    except requests.RequestException as exc:
+        raise ProviderError(f"Transitland station search failed: {exc}") from exc
+
+    if resp.status_code in (401, 403):
+        raise ProviderError("Transitland rejected the API key")
+    if resp.status_code == 429:
+        raise ProviderError("Transitland API rate limit reached")
+    if resp.status_code >= 400:
+        raise ProviderError(f"Transitland error {resp.status_code}")
+    try:
+        stops = (resp.json() or {}).get("stops") or []
+    except ValueError as exc:
+        raise ProviderError("Transitland returned invalid JSON") from exc
+
+    normalized_query = re.sub(r"[^a-z0-9]+", " ", query.casefold()).strip()
+    query_words = normalized_query.split()
+    results = []
+    for stop in stops:
+        location_type = stop.get("location_type")
+        if location_type not in (None, 0, 1):
+            continue
+        name = (stop.get("stop_name") or "").strip()
+        if not name:
+            continue
+        place = stop.get("place") or {}
+        city = (place.get("adm1_name") or "").strip()
+        country = (place.get("adm0_name") or "").strip()
+        region = ", ".join(part for part in (city, country) if part)
+        label = f"{name} — {region}" if region else name
+        feed = (stop.get("feed_version") or {}).get("feed") or {}
+        station_id = (
+            stop.get("onestop_id")
+            or (
+                f"{feed.get('onestop_id')}:{stop.get('stop_id')}"
+                if feed.get("onestop_id") and stop.get("stop_id")
+                else str(stop.get("id") or "")
+            )
+        )
+        # Multiple feeds can describe the same physical station with different
+        # stop IDs. Prefer parent-station records, then collapse matching labels.
+        normalized_name = re.sub(r"[^a-z0-9]+", " ", name.casefold()).strip()
+        parent = stop.get("parent") or {}
+        normalized_parent = re.sub(
+            r"[^a-z0-9]+", " ", (parent.get("stop_name") or "").casefold()
+        ).strip()
+        exact_match = normalized_query in (normalized_name, normalized_parent)
+        phrase_match = (
+            normalized_query in normalized_name or normalized_query in normalized_parent
+        )
+        all_words_match = bool(query_words) and all(
+            word in f"{normalized_name} {normalized_parent}" for word in query_words
+        )
+        results.append(
+            (
+                (
+                    0 if exact_match else 1,
+                    0 if phrase_match else 1,
+                    0 if all_words_match else 1,
+                    0 if location_type == 1 else 1,
+                    normalized_name,
+                ),
+                {
+                    "id": station_id,
+                    "name": name,
+                    "region": city,
+                    "country": country,
+                    "label": label,
+                    "code": stop.get("stop_code") or "",
+                },
+            )
+        )
+    results.sort(key=lambda result: result[0])
+    selected = []
+    seen = set()
+    for _, station in results:
+        dedup_key = station["label"].casefold()
+        if dedup_key in seen:
+            continue
+        seen.add(dedup_key)
+        selected.append(station)
+        if len(selected) >= limit:
+            break
+    return selected
 
 
 # --------------------------------------------------------------------------- #

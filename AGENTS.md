@@ -4,10 +4,10 @@ Guidance for agents working in this repository. Read this before changing code.
 
 ## What this is
 
-A self-hosted flight tracker. Users add a flight number and a date; a background
-worker refreshes the flight from FlightAware AeroAPI (with airframes.io as a
-fallback) and emails the owner (plus optional CCs) when something meaningful
-changes.
+A self-hosted trip itinerary and flight tracker. Users group manually entered
+travel items with tracked flights; a background worker refreshes flights from
+FlightAware AeroAPI (with airframes.io as a fallback) and emails the owner (plus
+optional CCs) when something meaningful changes.
 
 Deliberately small: one Python 3.12 / Flask service, no database, state in a
 single JSON file. API budget is a first-class design constraint — do not add
@@ -16,12 +16,13 @@ calls or shorten refresh intervals without good reason.
 ## Architecture
 
 ```
-app.py         Flask app: config, JSON storage, adaptive refresh worker,
-               alerts wiring, auth, HTTP API, startup
-providers.py   AeroAPI + airframes.io clients, flight selection, normalisation
+app.py         Flask app: config, JSON storage, trips/items API, adaptive
+               refresh worker, alerts wiring, auth, startup
+providers.py   AeroAPI + airframes.io clients, Transitland station search,
+               flight selection, normalisation
 alerts.py      Snapshot diffing, change detection, plain-text/HTML rendering
 mailer.py      SMTP sending (STARTTLS / implicit TLS)
-templates/     index.html (dashboard), login.html
+templates/     index.html (trip dashboard), login.html
 static/        app.js (vanilla JS polling UI), style.css, favicon.svg
 data/          Runtime state: flights.json + .worker.lock (git-ignored)
 ```
@@ -41,7 +42,10 @@ Refresh flow: worker thread → `should_fetch()` → `perform_fetch()` →
   AeroAPI cap, then save only if something changed.
 - `compute_ttl()` decides the per-flight interval from time-to-departure
   (`REFRESH_*_SECONDS`): daily when far out, down to 10 minutes when imminent or
-  in the air. `compute_final()` marks arrived/cancelled/overdue flights as final.
+  on the ground; once airborne it relaxes to `REFRESH_CRUISE_SECONDS` and speeds
+  back up for the final hour before arrival. Schedule-only flights poll on
+  `REFRESH_SCHEDULE_SECONDS`. `compute_final()` marks arrived/cancelled/overdue
+  flights as final.
 - Failed fetches get exponential backoff via `FETCH_BACKOFF_SECONDS` and
   `next_fetch_ts`; the outer loop rate-limits tracebacks to once per 5 minutes.
   Keep both protections when touching fetch logic, or a poison flight will spin.
@@ -75,17 +79,23 @@ Refresh flow: worker thread → `should_fetch()` → `perform_fetch()` →
 
 ## Data model and invariants
 
-`data/flights.json` holds `{"version", "flights": [...], "aero_calls": {},
-"aero_limit_notified": {}}`. Each flight includes `id`, `ident`, `date`,
-`owner`, `cc`, `data` (normalised provider dict), `alerts` (snapshot/retry
-state), `final`, and timing/backoff fields. Saves are atomic (`.tmp` +
-`os.replace`).
+`data/flights.json` holds `{"version", "flights": [...], "trips": [...],
+"aero_calls": {}, "aero_limit_notified": {}}`. Each flight includes `id`,
+`ident`, `date`, `owner`, optional `trip_id`, `cc`, `data` (normalised provider
+dict), `alerts` (snapshot/retry state), `final`, and timing/backoff fields.
+Trips have an `owner`, itinerary metadata, and typed manual `items`; older
+stores without `trips` are migrated in memory to an empty list. Saves are
+atomic (`.tmp` + `os.replace`).
 
 Invariants to preserve:
 
 - **Owner scoping.** Every flight has an `owner`; `GET /api/flights` filters to
   the current user; delete/refresh are owner-only (404 / 403). Never return
-  another user's flight.
+  another user's flight. Every trip and item is reachable only through its
+  owner's trip; a flight can only be linked to one of that owner's trips.
+- **Station search.** Transitland is optional and its key stays server-side.
+  `/api/stations/search` is authenticated, requires at least two query
+  characters, and caches results; it must not count against AeroAPI usage.
 - **Date semantics.** A flight's `date` is the **local date at the departure
   airport**, not UTC. AeroAPI windows are UTC-keyed, so `_date_window()` widens
   by a day either side and `_pick_flight()` / `_flight_date_matches()` select
@@ -96,8 +106,10 @@ Invariants to preserve:
   renderer use for local display. Keep new fields in that shape.
 - **Dedup.** Duplicate `ident + date` is rejected per owner (409); different
   users may track the same flight.
-- **Final flights** stop being fetched and are pruned at day rollover
-  (`last_prune_date`), never on the day they land.
+- **Final flights** stop being fetched and unassigned ones are pruned at day
+  rollover (`last_prune_date`), never on the day they land. Flights linked to
+  trips stay as itinerary history; deleting a trip unassigns, rather than
+  deletes, its tracked flights.
 - **AeroAPI counts.** Every AeroAPI request must go through code paths that
   increment `aero_calls` and respect the cap — including the add-flight
   validation call.
