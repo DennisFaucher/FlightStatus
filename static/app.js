@@ -3,7 +3,8 @@
 const POLL_MS = 15000;
 const ITEM_TYPES = {
   hotel: {
-    label: 'Hotel / stay',
+    label: 'Lodging',
+    icon: '🏨',
     fields: [
       ['name', 'Hotel or property name', 'text', true],
       ['check_in', 'Check-in', 'date'],
@@ -18,6 +19,7 @@ const ITEM_TYPES = {
   },
   train: {
     label: 'Train',
+    icon: '🚆',
     fields: [
       ['name', 'Rail operator', 'text', true],
       ['train_number', 'Train number', 'text'],
@@ -33,6 +35,7 @@ const ITEM_TYPES = {
   },
   rental_car: {
     label: 'Rental car',
+    icon: '🚗',
     fields: [
       ['name', 'Rental company', 'text', true],
       ['pickup_at', 'Pick-up', 'datetime-local'],
@@ -47,6 +50,7 @@ const ITEM_TYPES = {
   },
   activity: {
     label: 'Activity / event',
+    icon: '🎟️',
     fields: [
       ['name', 'Activity or event', 'text', true],
       ['provider', 'Provider', 'text'],
@@ -61,6 +65,7 @@ const ITEM_TYPES = {
   },
   restaurant: {
     label: 'Restaurant',
+    icon: '🍽️',
     fields: [
       ['name', 'Restaurant name', 'text', true],
       ['reservation_at', 'Reservation time', 'datetime-local'],
@@ -74,6 +79,7 @@ const ITEM_TYPES = {
   },
   other: {
     label: 'Other',
+    icon: '📌',
     fields: [
       ['name', 'Item name', 'text', true],
       ['start_at', 'Start', 'datetime-local'],
@@ -87,6 +93,7 @@ const ITEM_TYPES = {
   },
   flight: {
     label: 'Flight',
+    icon: '✈️',
     fields: [
       ['flight_number', 'Flight number', 'text', true],
       ['flight_date', 'Departure date', 'date', true],
@@ -401,7 +408,7 @@ function tripHtml(trip, linkedFlights, nowIso, trips) {
   const itemHtml = items.map((item) => {
     const type = ITEM_TYPES[item.type] || ITEM_TYPES.other;
     return `<article class="itinerary-item">
-      <div class="item-type">${esc(type.label)}</div>
+      <div class="item-type"><span aria-hidden="true">${type.icon}</span> ${esc(type.label)} <span aria-hidden="true">${type.icon}</span></div>
       <div class="item-content">
         <h3>${esc(item.name || type.label)}</h3>
         ${item.type === 'flight'

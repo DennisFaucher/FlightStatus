@@ -15,6 +15,9 @@ the free monthly credit.
 
 - **Trip itineraries** — group tracked flights with hotels, trains, rental cars,
   activities, restaurant reservations and flexible "other" entries.
+- **Matching itinerary icons** — each item type has a clear emoji badge, such as
+  ✈️ Flight, 🏨 Hotel, 🚆 Train, 🚗 Rental car, 🎟️ Activity, 🍽️ Restaurant,
+  and 📌 Other.
 - **Type-specific booking details** — dates/times, locations, confirmation
   references, links, and notes for each kind of item.
 - **Train station suggestions** — optional Transitland-powered suggestions for
@@ -68,7 +71,7 @@ key their windows by UTC.
 ## Trips and itinerary items
 
 Create a trip with a name, destination and optional dates. Add live-tracked
-flights, hotel/stay, train, rental-car, activity/event, restaurant or other
+flights, lodging, train, rental-car, activity/event, restaurant or other
 items to its itinerary. Choosing **Flight** in **Add itinerary item** creates a
 tracked flight linked to that trip; its live details show the origin,
 destination, local departure and arrival times, and whether each is early, on
