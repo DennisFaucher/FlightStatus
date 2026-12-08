@@ -212,9 +212,12 @@ function endpointHtml(label, airport, data, prefix, nowIso) {
 }
 
 function tripSelect(flight, trips) {
-  const options = [`<option value="">Unassigned</option>`].concat(
-    trips.map((trip) => `<option value="${esc(trip.id)}" ${flight.trip_id === trip.id ? 'selected' : ''}>${esc(trip.name)}</option>`)
-  );
+  const assignedToArchive = flight.trip_id && !trips.some((trip) => trip.id === flight.trip_id);
+  const options = [
+    `<option value="">Unassigned</option>`,
+    ...(assignedToArchive ? ['<option value="__archived__" selected disabled>Archived trip</option>'] : []),
+    ...trips.map((trip) => `<option value="${esc(trip.id)}" ${flight.trip_id === trip.id ? 'selected' : ''}>${esc(trip.name)}</option>`),
+  ];
   return `<label class="flight-assignment">Trip
     <select data-action="assign-flight" data-flight-id="${esc(flight.id)}">${options.join('')}</select>
   </label>`;
@@ -484,14 +487,41 @@ function renderFlights(data, trips) {
   return flights;
 }
 
-function renderTrips(trips, flights, nowIso) {
+function renderTrips(trips, archivedTrips, flights, nowIso) {
   const container = el('trips');
-  const empty = el('trips-empty');
-  container.innerHTML = trips.map((trip) =>
-    tripHtml(trip, flights.filter((flight) => flight.trip_id === trip.id), nowIso, trips)
-  ).join('');
-  empty.classList.toggle('hidden', trips.length > 0);
+  const archiveContainer = el('archived-trips');
+  const activeEmpty = el('trips-empty');
+  const archiveEmpty = el('archive-empty');
+  const renderTrip = (trip, activeTrips) => tripHtml(
+    trip,
+    flights.filter((flight) => flight.trip_id === trip.id),
+    nowIso,
+    activeTrips
+  );
+  container.innerHTML = trips.map((trip) => renderTrip(trip, trips)).join('');
+  archiveContainer.innerHTML = archivedTrips.map((trip) => renderTrip(trip, trips)).join('');
+  activeEmpty.classList.toggle('hidden', trips.length > 0);
+  archiveEmpty.classList.toggle('hidden', archivedTrips.length > 0);
   initializeItemForms(container);
+  initializeItemForms(archiveContainer);
+}
+
+function setTripView(view) {
+  const active = view === 'active';
+  el('trips-panel').classList.toggle('hidden', !active);
+  el('archive-panel').classList.toggle('hidden', active);
+  const activeTab = el('active-trips-tab');
+  const archiveTab = el('archived-trips-tab');
+  activeTab.classList.toggle('active', active);
+  archiveTab.classList.toggle('active', !active);
+  activeTab.setAttribute('aria-selected', String(active));
+  archiveTab.setAttribute('aria-selected', String(!active));
+}
+
+function onTripTabClick(event) {
+  const tab = event.target.closest('[data-trip-view]');
+  if (!tab) return;
+  setTripView(tab.dataset.tripView);
 }
 
 function renderStatus(data) {
@@ -538,12 +568,14 @@ async function fetchFlights() {
     const flightData = await flightRes.json();
     const tripData = await tripRes.json();
     // Keep an open edit form intact while the background poll runs.
-    if (document.querySelector('#trips .item-form:not(.hidden), #trips .trip-edit-form:not(.hidden), .flight-edit-form:not(.hidden)')) {
+    if (document.querySelector('#trips .item-form:not(.hidden), #trips .trip-edit-form:not(.hidden), #archived-trips .item-form:not(.hidden), #archived-trips .trip-edit-form:not(.hidden), .flight-edit-form:not(.hidden), [data-station-search]:focus')) {
       renderStatus(flightData);
       return;
     }
-    const flights = renderFlights(flightData, tripData.trips || []);
-    renderTrips(tripData.trips || [], flights, flightData.now);
+    const activeTrips = tripData.trips || [];
+    const archivedTrips = tripData.archived_trips || [];
+    const flights = renderFlights(flightData, activeTrips);
+    renderTrips(activeTrips, archivedTrips, flights, flightData.now);
     renderStatus(flightData);
   } catch (e) {
     // Keep the last good render on transient network errors.
@@ -807,10 +839,15 @@ async function sendTestEmail() {
 
 document.addEventListener('DOMContentLoaded', () => {
   el('trip-form').addEventListener('submit', onSubmit);
+  document.querySelector('.trip-tabs').addEventListener('click', onTripTabClick);
   el('trips').addEventListener('submit', onSubmit);
+  el('archived-trips').addEventListener('submit', onSubmit);
   el('trips').addEventListener('click', onClick);
+  el('archived-trips').addEventListener('click', onClick);
   el('trips').addEventListener('input', onStationInput);
   el('trips').addEventListener('keydown', onStationKeydown);
+  el('archived-trips').addEventListener('input', onStationInput);
+  el('archived-trips').addEventListener('keydown', onStationKeydown);
   el('unassigned-flights').addEventListener('click', onClick);
   el('trips').addEventListener('change', onChange);
   el('unassigned-flights').addEventListener('change', onChange);

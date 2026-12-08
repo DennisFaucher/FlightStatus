@@ -86,9 +86,13 @@ You can always enter a station manually if the service has no match.
 Tracked flights remain managed by AeroAPI and keep their existing notifications.
 Use the trip selector on a flight to add it to a trip or move it elsewhere.
 Flights already in the app are shown as unassigned after the upgrade; they are
-not automatically grouped. Completed flights linked to trips stay in the
-itinerary as trip history. Deleting a trip deletes its manual itinerary entries
-but keeps its tracked flights, which return to the unassigned list.
+not automatically grouped. Trips with an end date before the current UTC date
+appear in the Archive section with all itinerary items and tracked flight
+history intact. The end date is inclusive, and trips without an end date remain
+active. Archived trips remain editable, including their itinerary items and
+flight assignments; archival does not stop live tracking or alerts. Deleting a
+trip deletes its manual itinerary entries but keeps its
+tracked flights, which return to the unassigned list.
 
 There is no email-import or booking-provider sync in this version; itinerary
 details are entered manually.

@@ -48,14 +48,24 @@
     </form>
     <div id="message" class="message hidden"></div>
 
-    <section class="section-heading">
-      <h2>Your trips</h2>
-      <span class="section-rule"></span>
+    <nav class="trip-tabs" role="tablist" aria-label="Trip views">
+      <button type="button" class="trip-tab active" id="active-trips-tab" role="tab"
+              aria-controls="trips-panel" aria-selected="true" data-trip-view="active">Active</button>
+      <button type="button" class="trip-tab" id="archived-trips-tab" role="tab"
+              aria-controls="archive-panel" aria-selected="false" data-trip-view="archive">Archive</button>
+    </nav>
+    <section id="trips-panel" role="tabpanel" aria-labelledby="active-trips-tab">
+      <section id="trips" class="trips"></section>
+      <div id="trips-empty" class="empty hidden">
+        <p>No active trips. Create one above, then add the details of your itinerary.</p>
+      </div>
     </section>
-    <section id="trips" class="trips"></section>
-    <div id="trips-empty" class="empty hidden">
-      <p>No trips yet. Create one above, then add the details of your itinerary.</p>
-    </div>
+    <section id="archive-panel" class="hidden" role="tabpanel" aria-labelledby="archived-trips-tab">
+      <section id="archived-trips" class="trips"></section>
+      <div id="archive-empty" class="empty hidden">
+        <p>No archived trips yet. Trips are archived after their end date.</p>
+      </div>
+    </section>
 
     <section class="section-heading unassigned-heading">
       <h2>Unassigned flights</h2>
@@ -67,6 +77,6 @@
     </div>
   </main>
 
-  <script src="{{ url_for('static', filename='app.js') }}?v=9"></script>
+  <script src="{{ url_for('static', filename='app.js') }}?v=12"></script>
 </body>
 </html>

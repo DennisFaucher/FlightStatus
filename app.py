@@ -859,27 +859,42 @@ def api_station_search():
     return jsonify({"stations": stations})
 
 
+def _public_trip(trip):
+    return {
+        "id": trip["id"],
+        "name": trip.get("name", ""),
+        "destination": trip.get("destination", ""),
+        "start_date": trip.get("start_date", ""),
+        "end_date": trip.get("end_date", ""),
+        "notes": trip.get("notes", ""),
+        "items": trip.get("items", []),
+        "created_at": trip.get("created_at"),
+    }
+
+
+def _trip_is_archived(trip, today):
+    end_date = trip.get("end_date") or ""
+    return bool(end_date and _valid_date(end_date) and end_date < today)
+
+
 @app.route("/api/trips")
 @login_required
 def api_trips():
+    today = _today()
     with STATE_LOCK:
         store = load_store()
-        trips = [
-            {
-                "id": trip["id"],
-                "name": trip.get("name", ""),
-                "destination": trip.get("destination", ""),
-                "start_date": trip.get("start_date", ""),
-                "end_date": trip.get("end_date", ""),
-                "notes": trip.get("notes", ""),
-                "items": trip.get("items", []),
-                "created_at": trip.get("created_at"),
-            }
-            for trip in store.get("trips", [])
+        owned = [
+            trip for trip in store.get("trips", [])
             if trip.get("owner") == current_user()
         ]
+        trips = [_public_trip(trip) for trip in owned if not _trip_is_archived(trip, today)]
+        archived = [_public_trip(trip) for trip in owned if _trip_is_archived(trip, today)]
     trips.sort(key=lambda trip: (trip.get("start_date") or "9999", trip["name"].lower()))
-    return jsonify({"trips": trips})
+    archived.sort(
+        key=lambda trip: (trip.get("end_date") or "", trip["name"].lower()),
+        reverse=True,
+    )
+    return jsonify({"trips": trips, "archived_trips": archived})
 
 
 @app.route("/api/trips", methods=["POST"])
