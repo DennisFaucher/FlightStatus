@@ -19,7 +19,7 @@ calls or shorten refresh intervals without good reason.
 app.py         Flask app: config, JSON storage, trips/items API, adaptive
                refresh worker, alerts wiring, auth, startup
 providers.py   AeroAPI + airframes.io clients, Transitland station search,
-               flight selection, normalisation
+               API.SH Amtrak status, flight selection, normalisation
 alerts.py      Snapshot diffing, change detection, plain-text/HTML rendering
 mailer.py      SMTP sending (STARTTLS / implicit TLS)
 templates/     index.html (trip dashboard), login.html
@@ -53,6 +53,11 @@ Refresh flow: worker thread → `should_fetch()` → `perform_fetch()` →
   lives in the store (`aero_calls`). Hitting the cap sends one email per day
   (`aero_limit_notified`) and stops calls until the UTC day rolls over.
   `_respect_rate_limit()` enforces the minimum gap between calls.
+- Amtrak itinerary items optionally use API.SH when `APISH_API_KEY` is set.
+  Refresh each 30 minutes only while the service/arrival dates span today's US
+  Eastern date. Send `fresh=1` to bypass API.SH's 24-hour cache; each lookup
+  costs one credit. Cache identical number/date requests within a worker tick.
+  First status is silent; subsequent meaningful status changes may email.
 
 ### Alert pipeline (`alerts.py` + `_apply_alerts`)
 
@@ -86,6 +91,8 @@ dict), `alerts` (snapshot/retry state), `final`, and timing/backoff fields.
 Trips have an `owner`, itinerary metadata, and typed manual `items`; older
 stores without `trips` are migrated in memory to an empty list. Saves are
 atomic (`.tmp` + `os.replace`).
+Amtrak items keep their service date, Transitland station IDs, last normalized
+status, refresh timestamps/backoff, and email-alert snapshot inside the item.
 
 Invariants to preserve:
 
@@ -96,6 +103,10 @@ Invariants to preserve:
 - **Station search.** Transitland is optional and its key stays server-side.
   `/api/stations/search` is authenticated, requires at least two query
   characters, and caches results; it must not count against AeroAPI usage.
+- **Amtrak polling.** API.SH is optional and its key stays server-side. Only
+  query Amtrak items on dates spanned by their scheduled journey; never query
+  future or past runs. One API.SH request costs one credit and does not affect
+  AeroAPI counters.
 - **Date semantics.** A flight's `date` is the **local date at the departure
   airport**, not UTC. AeroAPI windows are UTC-keyed, so `_date_window()` widens
   by a day either side and `_pick_flight()` / `_flight_date_matches()` select

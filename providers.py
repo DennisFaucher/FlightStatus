@@ -30,6 +30,7 @@ log = logging.getLogger("flightstatus.providers")
 AERO_BASE = "https://aeroapi.flightaware.com/aeroapi"
 AIRFRAMES_BASE = "https://api.airframes.io/v1"
 TRANSITLAND_BASE = "https://transit.land/api/v2/rest"
+APISH_BASE = "https://api.api.sh"
 HTTP_TIMEOUT = 25
 
 IDENT_RE = re.compile(r"^([A-Z]{2,3})\s*(\d{1,4})$")
@@ -49,6 +50,10 @@ def airframes_key():
 
 def transitland_key():
     return (os.environ.get("TRANSITLAND_API_KEY") or "").strip()
+
+
+def apish_key():
+    return (os.environ.get("APISH_API_KEY") or "").strip()
 
 
 # --------------------------------------------------------------------------- #
@@ -545,6 +550,55 @@ def transitland_station_search(query, limit=8):
         if len(selected) >= limit:
             break
     return selected
+
+
+def apish_amtrak_status(train_number, service_date):
+    """Fetch fresh live status for one Amtrak train and service date."""
+    key = apish_key()
+    if not key:
+        raise ProviderError("APISH_API_KEY is not configured")
+    try:
+        resp = requests.get(
+            f"{APISH_BASE}/amtrak/v1/train-status",
+            params={
+                "train_number": train_number,
+                "date": service_date,
+                "fresh": 1,
+                "raw": 0,
+            },
+            headers={
+                "x-api-key": key,
+                "Accept": "application/json",
+                "User-Agent": "FlightStatus/1.0 (self-hosted trip itinerary)",
+            },
+            timeout=30,
+        )
+    except requests.RequestException as exc:
+        raise ProviderError(f"API.SH Amtrak lookup failed: {exc}") from exc
+
+    if resp.status_code == 404:
+        return None
+    if resp.status_code >= 400:
+        detail = ""
+        try:
+            detail = (resp.json() or {}).get("error") or ""
+        except ValueError:
+            pass
+        raise ProviderError(
+            f"API.SH Amtrak error {resp.status_code}"
+            f"{': ' + detail if detail else ''}"
+        )
+    try:
+        payload = resp.json()
+    except ValueError as exc:
+        raise ProviderError("API.SH returned invalid JSON") from exc
+    if not isinstance(payload, dict) or payload.get("success") is False:
+        raise ProviderError(
+            (payload or {}).get("error", "API.SH returned an invalid response")
+            if isinstance(payload, dict)
+            else "API.SH returned an invalid response"
+        )
+    return payload
 
 
 # --------------------------------------------------------------------------- #

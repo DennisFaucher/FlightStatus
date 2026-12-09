@@ -1,4 +1,4 @@
-"""Flight Status — a small self-hosted flight tracker.
+"""Travel Planner — a small self-hosted trip planner and flight tracker.
 
 Users add a flight number and a date; the app keeps departure/arrival times and
 terminals up to date using FlightAware AeroAPI (with airframes.io as a fallback).
@@ -18,6 +18,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 from functools import wraps
+from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
 
@@ -80,6 +81,8 @@ TTL_NOT_FOUND = _env_int("REFRESH_NOT_FOUND_SECONDS", 3600)
 AERO_MIN_INTERVAL = _env_int("AEROAPI_MIN_INTERVAL_SECONDS", 7)
 AERO_MAX_DAILY = _env_int("AEROAPI_MAX_DAILY_CALLS", 30)
 WORKER_INTERVAL = 10
+AMTRAK_REFRESH_SECONDS = 1800
+AMTRAK_TIMEZONE = ZoneInfo("America/New_York")
 STATION_SEARCH_CACHE_SECONDS = 3600
 STATION_SEARCH_CACHE_MAX = 256
 STATION_SEARCH_MAX_PER_MINUTE = 30
@@ -105,10 +108,10 @@ TRIP_ITEM_FIELDS = {
         "name", "check_in", "check_out", "address", "confirmation", "phone", "url",
         "notes",
     ),
-    "train": (
-        "name", "train_number", "depart_from", "depart_from_id", "arrive_at",
-        "arrive_at_id", "departure_at", "arrival_at", "confirmation", "url",
-        "notes",
+    "amtrak": (
+        "name", "train_number", "service_date", "depart_from", "depart_from_id",
+        "arrive_at", "arrive_at_id", "departure_at", "arrival_at",
+        "confirmation", "url", "notes",
     ),
     "rental_car": (
         "name", "pickup_at", "return_at", "pickup_location", "return_location",
@@ -310,6 +313,9 @@ def _trip_owned(store, trip_id, owner):
 def _trip_item_payload(payload, current=None):
     """Validate and normalize a typed itinerary item's fields."""
     item_type = str(payload.get("type") or (current or {}).get("type") or "").strip()
+    # Keep previously saved Train items editable after the type was renamed.
+    if item_type == "train":
+        item_type = "amtrak"
     allowed = TRIP_ITEM_FIELDS.get(item_type)
     if not allowed:
         return None, "Choose a supported itinerary item type"
@@ -319,6 +325,11 @@ def _trip_item_payload(payload, current=None):
         value = str(value or "").strip()
         max_length = 5000 if field == "notes" else 500
         result[field] = value[:max_length]
+    if item_type == "amtrak":
+        if not result.get("service_date") and result.get("departure_at"):
+            result["service_date"] = result["departure_at"][:10]
+        if result.get("service_date") and not _valid_date(result["service_date"]):
+            return None, "Enter a valid Amtrak service date (YYYY-MM-DD)"
     if item_type == "flight":
         result["name"] = result.get("flight_number", "")
     if not result.get("name"):
@@ -477,7 +488,7 @@ def _notify_aero_limit(store, now_ts):
     subject, text, html_body = alerts.render_notice(
         f"AeroAPI daily limit reached ({AERO_MAX_DAILY} calls)",
         [
-            f"Flight Status has used its full AeroAPI allowance for the UTC day {today}.",
+            f"Travel Planner has used its full AeroAPI allowance for the UTC day {today}.",
         ],
         bullets,
         footer,
@@ -520,6 +531,351 @@ def _acquire_worker_lock():
         return False
 
 
+def _amtrak_today():
+    """API.SH dates Amtrak service days in US Eastern time."""
+    return datetime.now(AMTRAK_TIMEZONE).date().isoformat()
+
+
+def _amtrak_item_service_date(item):
+    return (
+        item.get("service_date")
+        or (item.get("departure_at") or "")[:10]
+    )
+
+
+def _amtrak_item_runs_today(item, today):
+    service_date = _amtrak_item_service_date(item)
+    if not _valid_date(service_date):
+        return False
+    arrival_date = (item.get("arrival_at") or "")[:10] or service_date
+    if not _valid_date(arrival_date):
+        arrival_date = service_date
+    # Long-distance runs can cross midnight. Query only on calendar dates the
+    # planned journey spans, using the original Amtrak service date each time.
+    return service_date <= today <= max(service_date, arrival_date)
+
+
+def _normal_station_text(value):
+    if not value:
+        return ""
+    value = str(value).split(" — ", 1)[0].lower()
+    return re.sub(r"[^a-z0-9]+", "", value)
+
+
+def _amtrak_stop_matches(query, station):
+    wanted = _normal_station_text(query)
+    if not wanted:
+        return False
+    candidates = [
+        _normal_station_text(station.get(key))
+        for key in ("name", "facility", "code")
+        if station.get(key)
+    ]
+    combined = _normal_station_text(
+        " ".join(str(station.get(key) or "") for key in ("name", "facility", "code"))
+    )
+    return any(wanted in value or value in wanted for value in candidates) or (
+        bool(combined) and wanted in combined
+    )
+
+
+def _amtrak_event_delay(event):
+    if not isinstance(event, dict):
+        return None
+    value = event.get("delay_minutes")
+    if value is not None:
+        try:
+            return int(round(float(value)))
+        except (TypeError, ValueError):
+            pass
+    message = str(event.get("message") or "")
+    match = re.search(r"(\d+)\s*(?:minutes?|mins?|mi)?\s*(early|late)", message, re.I)
+    if match:
+        minutes = int(match.group(1))
+        return -minutes if match.group(2).lower() == "early" else minutes
+    scheduled = event.get("scheduled")
+    actual = event.get("time")
+    if scheduled and actual:
+        scheduled_ts = _parse_ts(scheduled)
+        actual_ts = _parse_ts(actual)
+        if scheduled_ts is not None and actual_ts is not None:
+            return int(round((actual_ts - scheduled_ts) / 60))
+    return None
+
+
+def _normalise_amtrak_event(event, time_zone=None):
+    if not isinstance(event, dict):
+        return None
+    return {
+        "scheduled": event.get("scheduled"),
+        "time": event.get("time"),
+        "time_type": event.get("time_type"),
+        "time_zone": time_zone,
+        "status": event.get("status"),
+        "message": event.get("message"),
+        "delay_minutes": _amtrak_event_delay(event),
+    }
+
+
+def _normalise_amtrak_status(item, payload, checked_at):
+    trains = payload.get("trains") or []
+    number = str(item.get("train_number") or "").strip().casefold()
+    candidates = []
+    for entry in trains:
+        train = entry.get("train") or {}
+        if (
+            str(train.get("number") or "").strip().casefold() == number
+            and str(train.get("date") or _amtrak_item_service_date(item))
+            == _amtrak_item_service_date(item)
+        ):
+            candidates.append(entry)
+    if not candidates:
+        return None
+
+    def route_score(entry):
+        train = entry.get("train") or {}
+        origin = train.get("origin") or {}
+        destination = train.get("destination") or {}
+        score = int(_amtrak_stop_matches(item.get("depart_from"), origin))
+        score += int(_amtrak_stop_matches(item.get("arrive_at"), destination))
+        stops = entry.get("stops") or []
+        score += int(any(
+            _amtrak_stop_matches(item.get("depart_from"), stop.get("station") or {})
+            for stop in stops
+        ))
+        score += int(any(
+            _amtrak_stop_matches(item.get("arrive_at"), stop.get("station") or {})
+            for stop in stops
+        ))
+        return score
+
+    entry = max(candidates, key=route_score)
+    train = entry.get("train") or {}
+    stops = entry.get("stops") or []
+    if not stops:
+        return None
+
+    origin_index = next(
+        (
+            index for index, stop in enumerate(stops)
+            if _amtrak_stop_matches(item.get("depart_from"), stop.get("station") or {})
+        ),
+        0,
+    )
+    destination_matches = [
+        index for index, stop in enumerate(stops)
+        if _amtrak_stop_matches(item.get("arrive_at"), stop.get("station") or {})
+    ]
+    after_origin = [index for index in destination_matches if index > origin_index]
+    if after_origin:
+        destination_index = after_origin[0]
+    elif destination_matches:
+        destination_index = destination_matches[0]
+    else:
+        destination_index = len(stops) - 1
+    origin_stop = stops[origin_index]
+    destination_stop = stops[destination_index]
+    origin_station = origin_stop.get("station") or {}
+    destination_station = destination_stop.get("station") or {}
+    departure = _normalise_amtrak_event(
+        origin_stop.get("departure") or origin_stop.get("arrival"),
+        origin_station.get("time_zone"),
+    )
+    arrival = _normalise_amtrak_event(
+        destination_stop.get("arrival") or destination_stop.get("departure"),
+        destination_station.get("time_zone"),
+    )
+    delay = (arrival or {}).get("delay_minutes")
+    if delay is None:
+        delay = (departure or {}).get("delay_minutes")
+    summary = str(entry.get("summary") or "").strip()
+    summary_lower = summary.lower()
+    cancelled = "cancel" in summary_lower or any(
+        "cancel" in str(
+            (stop.get("arrival") or {}).get("status")
+            or (stop.get("departure") or {}).get("status")
+            or ""
+        ).lower()
+        for stop in stops
+    )
+    arrived = (
+        bool(arrival and str(arrival.get("time_type") or "").upper() == "ACTUAL")
+        or "arrived" in summary_lower
+    )
+    if cancelled:
+        status = "Cancelled"
+    elif arrived:
+        status = "Arrived"
+    elif delay is not None and delay >= 15:
+        status = "Delayed"
+    elif "delay" in summary_lower or "late" in summary_lower:
+        status = "Delayed"
+    elif "on time" in summary_lower or "ontime" in summary_lower:
+        status = "On time"
+    elif delay is not None:
+        status = "On time"
+    else:
+        status = "In progress"
+
+    def station_summary(stop):
+        station = stop.get("station") or {}
+        return {
+            "name": station.get("facility") or station.get("name") or "",
+            "code": station.get("code") or "",
+        }
+
+    current = entry.get("last_known_location") or {}
+    current_location = current.get("station") or current.get("name") or ""
+    return {
+        "train_number": str(train.get("number") or item.get("train_number") or ""),
+        "route": train.get("route") or "",
+        "status": status,
+        "summary": summary,
+        "origin": station_summary(origin_stop),
+        "destination": station_summary(destination_stop),
+        "current_location": current_location,
+        "departure": departure,
+        "arrival": arrival,
+        "delay_minutes": delay,
+        "arrived": arrived,
+        "cancelled": cancelled,
+        "checked_at": checked_at,
+    }
+
+
+def _amtrak_alert_snapshot(status):
+    return {
+        "status": status.get("status"),
+        "delay_minutes": status.get("delay_minutes"),
+        "cancelled": bool(status.get("cancelled")),
+    }
+
+
+def _amtrak_alert_message(previous, current):
+    old_status = previous.get("status") or "Unknown"
+    new_status = current.get("status") or "Unknown"
+    if current.get("cancelled") and not previous.get("cancelled"):
+        return "The train has been cancelled."
+    if previous.get("cancelled") and not current.get("cancelled"):
+        return "The cancellation is no longer reported."
+    if old_status != new_status and new_status in ("Delayed", "On time", "Arrived"):
+        return f"Status changed from {old_status} to {new_status}."
+    old_delay = previous.get("delay_minutes")
+    new_delay = current.get("delay_minutes")
+    if (
+        new_status == "Delayed"
+        and old_delay is not None
+        and new_delay is not None
+        and abs(new_delay - old_delay) >= 15
+    ):
+        direction = "increased" if new_delay > old_delay else "decreased"
+        return f"The estimated arrival delay {direction} from {old_delay} to {new_delay} minutes."
+    return None
+
+
+def _apply_amtrak_alerts(trip, item, status, now_ts):
+    state = item.setdefault(
+        "amtrak_alert_state",
+        {"ident": f"Amtrak {item.get('train_number') or ''}".strip()},
+    )
+    snapshot = _amtrak_alert_snapshot(status)
+    previous = state.get("snapshot")
+    if previous is None:
+        state["snapshot"] = snapshot
+        return True
+    message = _amtrak_alert_message(previous, snapshot)
+    if not message or now_ts < _alert_backoff(state, now_ts):
+        return False
+
+    owner_flight = {"owner": trip.get("owner")}
+    recipient = _mail_ready(owner_flight)
+    if not recipient:
+        state["snapshot"] = snapshot
+        state["fail_count"] = 0
+        state.pop("retry_at", None)
+        return True
+
+    train_number = item.get("train_number") or ""
+    route = status.get("route") or ""
+    subject = f"[Travel Planner] Amtrak {train_number}: {status.get('status') or 'Status update'}"
+    bullets = [message]
+    if route:
+        bullets.append(f"Route: {route}")
+    if status.get("current_location"):
+        bullets.append(f"Last reported at: {status['current_location']}")
+    if status.get("delay_minutes") is not None:
+        bullets.append(f"Estimated arrival delay: {status['delay_minutes']} minutes")
+    footer = (
+        f"Service date: {_amtrak_item_service_date(item)}. "
+        "Live status supplied by API.SH."
+    )
+    rendered = alerts.render_notice(
+        subject,
+        [f"Amtrak train {train_number} status changed."],
+        bullets,
+        footer,
+    )
+    try:
+        mailer.send(recipient, *rendered)
+    except mailer.MailError as exc:
+        log.warning("Amtrak status alert for train %s not sent: %s", train_number, exc)
+        _record_failure(state, now_ts)
+        return True
+
+    state["snapshot"] = snapshot
+    state["fail_count"] = 0
+    state.pop("retry_at", None)
+    return True
+
+
+def _refresh_amtrak_item(trip, item, now_ts, today, response_cache):
+    if not _amtrak_item_runs_today(item, today):
+        return False
+    if (
+        item.get("amtrak_status", {}).get("arrived")
+        or item.get("amtrak_status", {}).get("cancelled")
+    ):
+        return False
+    if now_ts < float(item.get("amtrak_status_next_fetch_ts") or 0):
+        return False
+
+    train_number = str(item.get("train_number") or "").strip()
+    service_date = _amtrak_item_service_date(item)
+    if not train_number or not service_date:
+        return False
+    cache_key = (train_number.casefold(), service_date)
+    if cache_key not in response_cache:
+        try:
+            response_cache[cache_key] = (
+                providers.apish_amtrak_status(train_number, service_date),
+                None,
+            )
+        except providers.ProviderError as exc:
+            response_cache[cache_key] = (None, str(exc))
+    payload, error = response_cache[cache_key]
+
+    checked_at = datetime.now(timezone.utc).isoformat()
+    item["amtrak_status_checked_at"] = checked_at
+    item["amtrak_status_checked_ts"] = now_ts
+    item["amtrak_status_next_fetch_ts"] = now_ts + AMTRAK_REFRESH_SECONDS
+    if error:
+        item["amtrak_status_error"] = error
+        log.warning("Amtrak status lookup failed for train %s: %s", train_number, error)
+        return True
+    if not payload:
+        item["amtrak_status_error"] = "No live status found for this train and service date"
+        return True
+
+    status = _normalise_amtrak_status(item, payload, checked_at)
+    if not status:
+        item["amtrak_status_error"] = "No matching train run or stop data was returned"
+        return True
+    item["amtrak_status"] = status
+    item.pop("amtrak_status_error", None)
+    _apply_amtrak_alerts(trip, item, status, now_ts)
+    return True
+
+
 def _worker():
     last_error_log = 0.0
     while True:
@@ -546,6 +902,16 @@ def _worker():
                                 changed = True
                         if _apply_alerts(flight, now_ts):
                             changed = True
+                    if providers.apish_key():
+                        amtrak_today = _amtrak_today()
+                        amtrak_cache = {}
+                        for trip in store.get("trips", []):
+                            for item in trip.get("items", []):
+                                if item.get("type") in ("amtrak", "train"):
+                                    if _refresh_amtrak_item(
+                                        trip, item, now_ts, amtrak_today, amtrak_cache
+                                    ):
+                                        changed = True
                     if _notify_aero_limit(store, now_ts):
                         changed = True
                     if changed:
@@ -775,6 +1141,7 @@ def index():
         "index.html",
         user=current_user(),
         transitland_configured=bool(providers.transitland_key()),
+        apish_configured=bool(providers.apish_key()),
     )
 
 
@@ -1045,6 +1412,29 @@ def api_trip_item(trip_id, item_id):
         if error:
             return jsonify({"error": error}), 400
         previous = items[index]
+        if item["type"] == "amtrak" and previous.get("type") in ("amtrak", "train"):
+            same_run = all(
+                item.get(field) == previous.get(field)
+                for field in (
+                    "train_number",
+                    "service_date",
+                    "depart_from",
+                    "depart_from_id",
+                    "arrive_at",
+                    "arrive_at_id",
+                )
+            )
+            if same_run:
+                for field in (
+                    "amtrak_status",
+                    "amtrak_status_error",
+                    "amtrak_status_checked_at",
+                    "amtrak_status_checked_ts",
+                    "amtrak_status_next_fetch_ts",
+                    "amtrak_alert_state",
+                ):
+                    if field in previous:
+                        item[field] = previous[field]
         if item["type"] == "flight":
             linked_id = previous.get("linked_flight_id")
             if linked_id:
@@ -1138,10 +1528,10 @@ def api_test_email():
     try:
         mailer.send(
             recipient,
-            "[Flight Status] test email",
-            "This is a test alert from your Flight Status tracker.\n"
+            "[Travel Planner] test email",
+            "This is a test alert from your Travel Planner.\n"
             "If you can read this, email alerts are working.",
-            "<p>This is a test alert from your Flight Status tracker.<br>"
+            "<p>This is a test alert from your Travel Planner.<br>"
             "If you can read this, email alerts are working.</p>",
         )
     except mailer.MailError as exc:

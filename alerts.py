@@ -360,7 +360,7 @@ def render_changes(flight, data, changes):
     dep, arr = route(data)
     route_txt = f"{dep}→{arr}" if dep and arr else ""
     head = _simplify_subject(_subject_change(changes), data)
-    subject = f"[Flight Status] {ident} {route_txt}: {head}".strip()
+    subject = f"[Travel Planner] {ident} {route_txt}: {head}".strip()
     subject = re.sub(r"\s+", " ", subject)
 
     lines = [f"{ident} ({flight.get('date')}) — change detected", ""]
@@ -369,7 +369,7 @@ def render_changes(flight, data, changes):
     if late and not any(c.startswith("Estimated departure") or c.startswith("Actual departure") for c in changes):
         lines.append(f"  • Running about {late} min late")
     lines += [""] + [f"{label}: {value}" for label, value in _base_lines(data, flight)]
-    lines += ["", "Open Flight Status to see live details."]
+    lines += ["", "Open Travel Planner to see live details."]
 
     text = "\n".join(lines)
     html_body = _render_html(subject, [("Change", c) for c in changes], data, flight)
@@ -388,7 +388,7 @@ def render_reminder(flight, data, dep_value, now_ts):
         minutes = int(round((dep_dt.timestamp() - now_ts) / 60))
     lead_txt = _humanize_minutes(minutes) if minutes is not None else "soon"
 
-    subject = f"[Flight Status] {ident} departs in {lead_txt} ({dep_local})"
+    subject = f"[Travel Planner] {ident} departs in {lead_txt} ({dep_local})"
 
     lines = [
         f"{ident} ({flight.get('date')}) is scheduled to depart in about "
@@ -400,7 +400,7 @@ def render_reminder(flight, data, dep_value, now_ts):
     lines.append(f"Departing: {terminal} / {gate}")
     lines.append(f"Status: {data.get('status') or 'unknown'}")
     lines += [""] + [f"{label}: {value}" for label, value in _base_lines(data, flight)]
-    lines += ["", "Open Flight Status to see live details."]
+    lines += ["", "Open Travel Planner to see live details."]
 
     text = "\n".join(lines)
     html_body = _render_html(
@@ -467,10 +467,10 @@ def _shell(heading, inner):
 <div style="max-width:560px;margin:0 auto;background:#fff;border:1px solid #e3e5e8;
             border-radius:8px;padding:18px">
   <div style="font-size:12px;letter-spacing:.08em;text-transform:uppercase;color:#6b7280;
-             margin-bottom:6px">Flight Status</div>
+             margin-bottom:6px">Travel Planner</div>
   <div style="font-size:17px;font-weight:600;margin-bottom:14px">{esc(heading)}</div>
   {inner}
   <div style="margin-top:16px;font-size:12px;color:#6b7280">
-    Sent with love by Dennis and the Plex Flight Status tracker.
+     Sent by Travel Planner.
   </div>
 </div></body></html>"""

@@ -3,13 +3,14 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Trips · Flight Status</title>
+  <title>Trips · Travel Planner</title>
   <link rel="icon" type="image/svg+xml" href="{{ url_for('static', filename='favicon.svg') }}">
   <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}?v=8">
 </head>
-<body data-station-search="{{ 'true' if transitland_configured else 'false' }}">
+<body data-station-search="{{ 'true' if transitland_configured else 'false' }}"
+      data-amtrak-status="{{ 'true' if apish_configured else 'false' }}">
   <header class="topbar">
-    <div class="brand">✈ Flight Status · Travel Ledger</div>
+    <div class="brand">✈ Travel Planner</div>
     <div class="topbar-right">
       <span id="usage" class="usage muted"></span>
       <span id="alerts" class="usage muted"></span>
@@ -77,6 +78,6 @@
     </div>
   </main>
 
-  <script src="{{ url_for('static', filename='app.js') }}?v=12"></script>
+  <script src="{{ url_for('static', filename='app.js') }}?v=14"></script>
 </body>
 </html>

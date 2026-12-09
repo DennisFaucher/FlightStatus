@@ -14,7 +14,7 @@ from email.utils import formataddr
 
 log = logging.getLogger("flightstatus.mailer")
 
-DEFAULT_FROM_NAME = "Flight Status"
+DEFAULT_FROM_NAME = "Travel Planner"
 
 
 class MailError(Exception):

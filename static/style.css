@@ -225,6 +225,24 @@ main {
 .flight-itinerary-times .endpoint .big-time { font-size: 1.25rem; }
 .flight-itinerary-times .endpoint .sched { font-size: 0.74rem; }
 .flight-itinerary-times .endpoint .meta { font-size: 0.78rem; }
+.amtrak-live-status {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  margin-top: 0.55rem;
+  padding: 0.55rem 0.65rem;
+  border-left: 3px solid var(--blue);
+  background: #f1ead4;
+  font-size: 0.8rem;
+}
+.amtrak-status-head { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem 0.65rem; }
+.amtrak-status-head .muted { margin-left: auto; font-size: 0.72rem; }
+.amtrak-summary { margin: 0; color: var(--muted); font-size: 0.75rem; }
+.amtrak-events { display: grid; grid-template-columns: 1fr 1fr; gap: 0.5rem; }
+.amtrak-event { display: flex; flex-direction: column; gap: 0.1rem; }
+.amtrak-event > span { color: var(--muted); font-size: 0.72rem; }
+.amtrak-event strong { font-size: 0.82rem; }
+.amtrak-attribution { color: var(--muted); font-size: 0.68rem; text-align: right; }
 .item-summary { display: flex; flex-wrap: wrap; gap: 0.2rem 0.85rem; margin-top: 0.25rem; color: var(--muted); font-size: 0.82rem; }
 .item-summary b { color: var(--text); font-weight: 600; }
 .item-notes { margin: 0.35rem 0; font-size: 0.85rem; white-space: pre-wrap; }
@@ -549,6 +567,7 @@ button.ghost:hover { border: none; color: var(--accent); filter: brightness(1.15
   .item-actions { grid-column: 2; grid-row: 2; }
   .item-form, .trip-edit-form { grid-column: 1 / -1; }
   .item-form-grid, .trip-edit-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .amtrak-events { grid-template-columns: 1fr; }
   .flight-assignment { width: 100%; }
   .flight-edit-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .flight-edit-cc { grid-column: 1 / -1; }

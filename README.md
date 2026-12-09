@@ -1,4 +1,4 @@
-# Flight Status
+# Travel Planner
 
 A small self-hosted trip planner and flight tracker. Group flights, stays and
 other travel arrangements into trips, while tracked flights continue to show
@@ -13,13 +13,16 @@ the free monthly credit.
 
 ## Features
 
-- **Trip itineraries** — group tracked flights with hotels, trains, rental cars,
+- **Trip itineraries** — group tracked flights with hotels, Amtrak, rental cars,
   activities, restaurant reservations and flexible "other" entries.
 - **Matching itinerary icons** — each item type has a clear emoji badge, such as
-  ✈️ Flight, 🏨 Hotel, 🚆 Train, 🚗 Rental car, 🎟️ Activity, 🍽️ Restaurant,
+  ✈️ Flight, 🏨 Hotel, 🚆 Amtrak, 🚗 Rental car, 🎟️ Activity, 🍽️ Restaurant,
   and 📌 Other.
 - **Type-specific booking details** — dates/times, locations, confirmation
   references, links, and notes for each kind of item.
+- **Amtrak live status** — optional API.SH integration checks trains every
+  30 minutes on their service/travel dates and emails on meaningful status
+  changes.
 - **Train station suggestions** — optional Transitland-powered suggestions for
   departure and arrival stations, with manual entry still available. Search
   results prioritize exact station-name matches over broad full-text matches,
@@ -71,15 +74,22 @@ key their windows by UTC.
 ## Trips and itinerary items
 
 Create a trip with a name, destination and optional dates. Add live-tracked
-flights, lodging, train, rental-car, activity/event, restaurant or other
+flights, lodging, Amtrak, rental-car, activity/event, restaurant or other
 items to its itinerary. Choosing **Flight** in **Add itinerary item** creates a
 tracked flight linked to that trip; its live details show the origin,
 destination, local departure and arrival times, and whether each is early, on
 time or delayed. Status, gates and alerts work like any other tracked flight.
-Removing the Flight item also stops tracking it. Other
-types have fields suited to their booking (for example, hotel check-in/out or
-train stations and departure/arrival times), plus optional confirmation details,
-links and notes. If `TRANSITLAND_API_KEY` is configured, train station fields
+Removing the Flight item also stops tracking it. The **Amtrak** item has fields
+for train number, service date, stations, and departure/arrival times; use
+**Other** for non-Amtrak rail services. When `APISH_API_KEY` is configured, the
+app requests live stop times every 30 minutes while the itinerary spans the
+current US Eastern date. It emails meaningful changes (for example, on-time to
+delayed or cancellation); the first result is stored without an alert.
+
+Other types have fields suited to their booking (for example, hotel check-in/out),
+plus optional confirmation details, links and notes. Previously saved Train
+items continue to display and edit as Amtrak. If `TRANSITLAND_API_KEY` is
+configured, Amtrak station fields
 offer debounced name suggestions; selecting a match also saves its station ID.
 You can always enter a station manually if the service has no match.
 
@@ -124,6 +134,7 @@ disable email alerts entirely.
 | `AEROAPI_KEY` | — | FlightAware AeroAPI key (primary data source). |
 | `AIRFRAMES_API_KEY` | — | Optional airframes.io key for the fallback source. |
 | `TRANSITLAND_API_KEY` | — | Optional Transitland key for train-station autocomplete. |
+| `APISH_API_KEY` | — | Optional API.SH key for live Amtrak train status. One credit per fresh lookup; the account includes 1,000 free credits/month. |
 | `SECRET_KEY` | — | Signs the session cookie. Use a long random string. |
 | `REFRESH_*_SECONDS` | various | Adaptive refresh intervals by how close the flight is (see `.env.example`; includes separate `REFRESH_CRUISE_SECONDS`, `REFRESH_SCHEDULE_SECONDS` and `REFRESH_NOT_FOUND_SECONDS`). |
 | `AEROAPI_MIN_INTERVAL_SECONDS` | `7` | Minimum gap between two AeroAPI calls. |
@@ -157,6 +168,8 @@ When SMTP is configured, alerts are sent for:
 
 - **Status changes** — scheduled → departed → en route → landed, cancellations,
   diversions.
+- **Amtrak status changes** — on-time/delayed transitions and cancellations
+  when `APISH_API_KEY` is configured.
 - **Gate / terminal changes** — at either end of the flight.
 - **Leaving soon** — a reminder `ALERT_LEAD_MINUTES` before departure.
 
@@ -186,6 +199,15 @@ per minute. This app keeps you inside that:
 
 Live flight data is available roughly −10 days to +2 days from now; beyond that
 the app uses the airline schedule endpoint, which provides times but not gates.
+
+## Amtrak status usage
+
+Amtrak status is separate from AeroAPI. The optional API.SH integration makes a
+fresh one-credit lookup every 30 minutes only while an itinerary's service and
+arrival dates include today in US Eastern time. The API.SH account includes
+1,000 free credits per month; calls made with `fresh=1` bypass its 24-hour cache.
+Set a spending limit in the API.SH dashboard if you want a hard account-level
+ceiling. The app does not query future or past service dates.
 
 ## HTTP API
 

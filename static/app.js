@@ -17,12 +17,13 @@ const ITEM_TYPES = {
     ],
     summary: ['check_in', 'check_out', 'address', 'confirmation'],
   },
-  train: {
-    label: 'Train',
+  amtrak: {
+    label: 'Amtrak',
     icon: '🚆',
     fields: [
-      ['name', 'Rail operator', 'text', true],
+      ['name', 'Train name / route', 'text', true],
       ['train_number', 'Train number', 'text'],
+      ['service_date', 'Service date', 'date', true],
       ['depart_from', 'Departing station', 'text'],
       ['arrive_at', 'Arrival station', 'text'],
       ['departure_at', 'Departure', 'datetime-local'],
@@ -31,7 +32,7 @@ const ITEM_TYPES = {
       ['url', 'Ticket or booking link', 'url'],
       ['notes', 'Notes', 'textarea'],
     ],
-    summary: ['train_number', 'depart_from', 'arrive_at', 'departure_at', 'arrival_at', 'confirmation'],
+    summary: ['train_number', 'service_date', 'depart_from', 'arrive_at', 'departure_at', 'arrival_at', 'confirmation'],
   },
   rental_car: {
     label: 'Rental car',
@@ -111,6 +112,10 @@ const FIELD_LABELS = Object.fromEntries(
 let stationFieldCounter = 0;
 
 function el(id) { return document.getElementById(id); }
+
+function canonicalItemType(type) {
+  return type === 'train' ? 'amtrak' : type;
+}
 
 function esc(value) {
   return String(value == null ? '' : value).replace(/[&<>"']/g, (c) => (
@@ -292,12 +297,71 @@ function formatItemValue(value) {
 }
 
 function itemSummary(item) {
-  const config = ITEM_TYPES[item.type] || ITEM_TYPES.other;
+  const config = ITEM_TYPES[canonicalItemType(item.type)] || ITEM_TYPES.other;
   const details = config.summary
     .filter((field) => item[field])
     .map((field) => `<span><b>${esc(FIELD_LABELS[field] || field)}:</b> ${esc(formatItemValue(item[field]))}</span>`)
     .join('');
   return `<div class="item-summary">${details || '<span class="muted">Details not added</span>'}</div>`;
+}
+
+function amtrakEventHtml(label, event) {
+  if (!event) return '';
+  const time = event.time
+    ? `${event.time_type === 'ACTUAL' ? 'Actual' : 'Estimated'} ${fmtTime(event.time, event.time_zone)}`
+    : '';
+  const scheduled = event.scheduled && event.scheduled !== event.time
+    ? ` · scheduled ${fmtTime(event.scheduled, event.time_zone)}` : '';
+  const note = event.message || event.status || '';
+  return `<div class="amtrak-event">
+    <span>${esc(label)}</span>
+    <strong>${esc(time || note || 'Time unavailable')}</strong>
+    ${scheduled ? `<span>${esc(scheduled)}</span>` : ''}
+    ${note && time ? `<span>${esc(note)}</span>` : ''}
+  </div>`;
+}
+
+function amtrakStatusHtml(item, nowIso) {
+  const status = item.amtrak_status;
+  if (!status) {
+    const error = item.amtrak_status_error
+      ? `<span class="card-error">${esc(item.amtrak_status_error)}</span>` : '';
+    let message = 'Live status checks run on the service date.';
+    if (document.body.dataset.amtrakStatus !== 'true') {
+      message = 'Add APISH_API_KEY to .env to enable live status.';
+    } else if (item.service_date && item.service_date > localDateInput()) {
+      message = `Status checks begin on ${esc(item.service_date)}.`;
+    } else if (!item.train_number || !item.service_date) {
+      message = 'Add a train number and service date to enable live status.';
+    } else if (!error) {
+      message = 'Waiting for the first live status check.';
+    }
+    return `<div class="amtrak-live-status"><span class="muted">${message}</span>${error}</div>`;
+  }
+
+  const cancelled = !!status.cancelled;
+  const delayed = status.status === 'Delayed';
+  const arrived = !!status.arrived;
+  const badgeClass = cancelled ? 'bad' : delayed ? 'warn' : arrived ? 'done' : 'active';
+  const checked = status.checked_at ? `checked ${relative(status.checked_at, nowIso)}`
+    : 'status time unknown';
+  const current = status.current_location
+    ? `<span>Last reported at <strong>${esc(status.current_location)}</strong></span>` : '';
+  const route = status.route ? `<span>${esc(status.route)}</span>` : '';
+  const events = `${amtrakEventHtml('Departure', status.departure)}${amtrakEventHtml('Arrival', status.arrival)}`;
+  const error = item.amtrak_status_error
+    ? `<span class="card-error">${esc(item.amtrak_status_error)}</span>` : '';
+  return `<div class="amtrak-live-status">
+    <div class="amtrak-status-head">
+      <span class="badge ${badgeClass}">${esc(status.status || 'Status unavailable')}</span>
+      ${route}${current}
+      <span class="muted">${esc(checked)}</span>
+    </div>
+    ${status.summary ? `<p class="amtrak-summary">${esc(status.summary)}</p>` : ''}
+    <div class="amtrak-events">${events}</div>
+    ${error}
+    <span class="amtrak-attribution">Live status via <a href="https://api.sh/amtrak-api" target="_blank" rel="noopener noreferrer">API.SH</a></span>
+  </div>`;
 }
 
 function flightPunctuality(data, prefix) {
@@ -367,8 +431,9 @@ function itemFieldMarkup(field, values = {}) {
 }
 
 function itemFormHtml(tripId, item = null) {
+  const selectedType = item ? canonicalItemType(item.type) : '';
   const options = Object.entries(ITEM_TYPES).map(([type, config]) =>
-    `<option value="${type}" ${item && item.type === type ? 'selected' : ''}>${esc(config.label)}</option>`
+    `<option value="${type}" ${selectedType === type ? 'selected' : ''}>${esc(config.label)}</option>`
   ).join('');
   const itemClass = item && item.type === 'flight' ? 'flight-item-form' : '';
   return `<form class="item-form hidden ${itemClass}" data-trip-id="${esc(tripId)}" ${item ? `data-item-id="${esc(item.id)}" data-values="${esc(JSON.stringify(item))}"` : ''}>
@@ -409,14 +474,16 @@ function tripHtml(trip, linkedFlights, nowIso, trips) {
     )
   );
   const itemHtml = items.map((item) => {
-    const type = ITEM_TYPES[item.type] || ITEM_TYPES.other;
+    const type = ITEM_TYPES[canonicalItemType(item.type)] || ITEM_TYPES.other;
     return `<article class="itinerary-item">
       <div class="item-type"><span aria-hidden="true">${type.icon}</span> ${esc(type.label)} <span aria-hidden="true">${type.icon}</span></div>
       <div class="item-content">
         <h3>${esc(item.name || type.label)}</h3>
         ${item.type === 'flight'
           ? flightItineraryHtml(linkedFlights.find((flight) => flight.id === item.linked_flight_id), nowIso)
-          : itemSummary(item)}
+          : canonicalItemType(item.type) === 'amtrak'
+            ? `${itemSummary(item)}${amtrakStatusHtml(item, nowIso)}`
+            : itemSummary(item)}
         ${item.type === 'flight' ? '' : item.notes ? `<p class="item-notes">${esc(item.notes)}</p>` : ''}
         ${item.url ? `<a class="item-link" href="${esc(item.url)}" target="_blank" rel="noopener noreferrer">Open booking / details ↗</a>` : ''}
       </div>
@@ -458,6 +525,9 @@ function tripHtml(trip, linkedFlights, nowIso, trips) {
 }
 
 function setItemFormType(form, type, values = {}) {
+  if (type === 'amtrak' && !values.service_date && values.departure_at) {
+    values = { ...values, service_date: values.departure_at.slice(0, 10) };
+  }
   const config = ITEM_TYPES[type] || ITEM_TYPES.other;
   form.querySelector('.item-fields').innerHTML = config.fields.map((field) =>
     itemFieldMarkup(field, values)
