@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Trips · Travel Planner</title>
   <link rel="icon" type="image/svg+xml" href="{{ url_for('static', filename='favicon.svg') }}">
-  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}?v=8">
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}?v=10">
 </head>
 <body data-station-search="{{ 'true' if transitland_configured else 'false' }}"
       data-amtrak-status="{{ 'true' if apish_configured else 'false' }}">
@@ -78,6 +78,6 @@
     </div>
   </main>
 
-  <script src="{{ url_for('static', filename='app.js') }}?v=14"></script>
+  <script src="{{ url_for('static', filename='app.js') }}?v=20"></script>
 </body>
 </html>

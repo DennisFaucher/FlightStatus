@@ -272,24 +272,28 @@ function flightCardHtml(flight, nowIso, trips) {
       <button type="button" data-action="refresh">Refresh</button>
       <button type="button" class="danger" data-action="delete-flight">Remove</button>
     </div>
-    <form class="flight-edit-form hidden" data-flight-id="${esc(flight.id)}">
-      <div class="flight-edit-grid">
-        <label class="field">Flight number
-          <input name="ident" value="${esc(flight.ident)}" maxlength="8" required>
-        </label>
-        <label class="field">Departure date
-          <input type="date" name="date" value="${esc(flight.date)}" required>
-        </label>
-        <label class="field flight-edit-cc">CC (comma separated emails)
-          <input name="cc" value="${esc(flight.cc || '')}" maxlength="1000">
-        </label>
-      </div>
-      <div class="form-actions">
-        <button type="submit" class="primary">Save flight</button>
-        <button type="button" data-action="cancel-form">Cancel</button>
-      </div>
-    </form>
+    ${flightEditFormHtml(flight)}
   </article>`;
+}
+
+function flightEditFormHtml(flight) {
+  return `<form class="flight-edit-form hidden" data-flight-id="${esc(flight.id)}">
+    <div class="flight-edit-grid">
+      <label class="field">Flight number
+        <input name="ident" value="${esc(flight.ident)}" maxlength="8" required>
+      </label>
+      <label class="field">Departure date
+        <input type="date" name="date" value="${esc(flight.date)}" required>
+      </label>
+      <label class="field flight-edit-cc">CC (comma separated emails)
+        <input name="cc" value="${esc(flight.cc || '')}" maxlength="1000">
+      </label>
+    </div>
+    <div class="form-actions">
+      <button type="submit" class="primary">Save flight</button>
+      <button type="button" data-action="cancel-form">Cancel</button>
+    </div>
+  </form>`;
 }
 
 function formatItemValue(value) {
@@ -396,9 +400,33 @@ function flightItineraryHtml(flight, nowIso) {
   const punctualityBadge = punctuality
     ? `<span class="badge ${isDelayed ? 'warn' : 'done'}">${esc(punctuality)}</span>`
     : '';
-  return `<div class="flight-itinerary-status">${statusBadge}${punctualityBadge}</div>
+  const divertedBadge = flight.diverted
+    ? `<span class="badge bad">Diverted${destination.iata ? ` to ${esc(destination.iata)}` : ''}</span>`
+    : '';
+  const progress = (typeof data.progress_percent === 'number'
+    && data.progress_percent > 0 && data.progress_percent < 100)
+    ? `<div class="progress"><div style="width:${Math.min(100, data.progress_percent)}%"></div></div>` : '';
+  const updated = flight.last_fetched ? relative(flight.last_fetched, nowIso) : 'not yet';
+  const metadata = [
+    data.aircraft_type,
+    data.registration,
+    data.source ? `source: ${data.source}` : '',
+    `updated ${updated}`,
+  ].filter(Boolean).map((value) => `<span>${esc(value)}</span>`).join('');
+  const ccHtml = flight.cc ? `<div class="card-cc">CC: ${esc(flight.cc)}</div>` : '';
+  return `<div class="flight-itinerary-status">${statusBadge}${punctualityBadge}${divertedBadge}</div>
     <div class="times flight-itinerary-times">${departure}${arrival}</div>
-    ${flight.error ? `<p class="card-error">${esc(flight.error)}</p>` : ''}`;
+    ${progress}
+    ${flight.error ? `<p class="card-error">${esc(flight.error)}</p>` : ''}
+    ${ccHtml}
+    <div class="card-foot itinerary-flight-foot">
+      ${metadata}
+      <span class="spacer"></span>
+      <button type="button" data-action="edit-flight">Edit flight</button>
+      <button type="button" data-action="refresh">Refresh</button>
+      <button type="button" class="danger" data-action="delete-flight">Stop tracking</button>
+    </div>
+    ${flightEditFormHtml(flight)}`;
 }
 
 function itemFieldMarkup(field, values = {}) {
@@ -475,12 +503,17 @@ function tripHtml(trip, linkedFlights, nowIso, trips) {
   );
   const itemHtml = items.map((item) => {
     const type = ITEM_TYPES[canonicalItemType(item.type)] || ITEM_TYPES.other;
-    return `<article class="itinerary-item">
+    const linkedFlight = item.type === 'flight'
+      ? linkedFlights.find((flight) => flight.id === item.linked_flight_id)
+      : null;
+    const flightClass = linkedFlight ? ' flight-card' : '';
+    const flightId = linkedFlight ? ` data-id="${esc(linkedFlight.id)}"` : '';
+    return `<article class="itinerary-item${flightClass}"${flightId}>
       <div class="item-type"><span aria-hidden="true">${type.icon}</span> ${esc(type.label)} <span aria-hidden="true">${type.icon}</span></div>
       <div class="item-content">
         <h3>${esc(item.name || type.label)}</h3>
         ${item.type === 'flight'
-          ? flightItineraryHtml(linkedFlights.find((flight) => flight.id === item.linked_flight_id), nowIso)
+          ? flightItineraryHtml(linkedFlight, nowIso)
           : canonicalItemType(item.type) === 'amtrak'
             ? `${itemSummary(item)}${amtrakStatusHtml(item, nowIso)}`
             : itemSummary(item)}
@@ -494,9 +527,21 @@ function tripHtml(trip, linkedFlights, nowIso, trips) {
       ${itemFormHtml(trip.id, item)}
     </article>`;
   }).join('');
-  const flightHtml = linkedFlights.length
-    ? `<div class="trip-flight-list">${linkedFlights.map((flight) => flightCardHtml(flight, nowIso, trips)).join('')}</div>`
-    : '<p class="muted trip-no-flights">No live-tracked flights in this trip.</p>';
+  const representedFlightIds = new Set(
+    items
+      .filter((item) => item.type === 'flight' && item.linked_flight_id)
+      .map((item) => item.linked_flight_id)
+  );
+  const otherTrackedFlights = linkedFlights.filter(
+    (flight) => !representedFlightIds.has(flight.id)
+  );
+  const otherFlightsHtml = otherTrackedFlights.length
+    ? `<section class="trip-flights">
+        <h3>Other tracked flights <span>${otherTrackedFlights.length}</span></h3>
+        <div class="trip-flight-list">${otherTrackedFlights
+          .map((flight) => flightCardHtml(flight, nowIso, trips)).join('')}</div>
+      </section>`
+    : '';
   return `<article class="trip-card" data-trip-id="${esc(trip.id)}">
     <header class="trip-head">
       <div>
@@ -517,10 +562,7 @@ function tripHtml(trip, linkedFlights, nowIso, trips) {
       <h3>Itinerary <span>${items.length}</span></h3>
       ${items.length ? itemHtml : '<p class="muted">No itinerary items yet.</p>'}
     </section>
-    <section class="trip-flights">
-      <h3>Tracked flights <span>${linkedFlights.length}</span></h3>
-      ${flightHtml}
-    </section>
+    ${otherFlightsHtml}
   </article>`;
 }
 
@@ -562,14 +604,14 @@ function renderTrips(trips, archivedTrips, flights, nowIso) {
   const archiveContainer = el('archived-trips');
   const activeEmpty = el('trips-empty');
   const archiveEmpty = el('archive-empty');
-  const renderTrip = (trip, activeTrips) => tripHtml(
+  const renderTrip = (trip) => tripHtml(
     trip,
     flights.filter((flight) => flight.trip_id === trip.id),
     nowIso,
-    activeTrips
+    trips
   );
-  container.innerHTML = trips.map((trip) => renderTrip(trip, trips)).join('');
-  archiveContainer.innerHTML = archivedTrips.map((trip) => renderTrip(trip, trips)).join('');
+  container.innerHTML = trips.map(renderTrip).join('');
+  archiveContainer.innerHTML = archivedTrips.map(renderTrip).join('');
   activeEmpty.classList.toggle('hidden', trips.length > 0);
   archiveEmpty.classList.toggle('hidden', archivedTrips.length > 0);
   initializeItemForms(container);

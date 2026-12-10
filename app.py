@@ -102,6 +102,10 @@ WORKER_LOCK_FILE = os.path.join(DATA_DIR, ".worker.lock")
 
 IDENT_RE = re.compile(r"^[A-Z0-9]{3,8}$")
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+DUPLICATE_FLIGHT_MESSAGE = (
+    "This flight number and departure date are already tracked. Each flight can "
+    "be tracked once; find the existing flight in its trip or under Unassigned flights."
+)
 
 TRIP_ITEM_FIELDS = {
     "hotel": (
@@ -1363,16 +1367,59 @@ def api_add_trip_item(trip_id):
         if not trip:
             return jsonify({"error": "Trip not found"}), 404
         if item["type"] == "flight":
-            flight, error, status = _create_tracked_flight(
-                store,
-                current_user(),
-                item["flight_number"],
-                item["flight_date"],
-                item.get("cc"),
-                trip_id,
+            owner = current_user()
+            flight = next(
+                (
+                    entry for entry in store.get("flights", [])
+                    if entry.get("owner") == owner
+                    and entry.get("ident") == item["flight_number"]
+                    and entry.get("date") == item["flight_date"]
+                ),
+                None,
             )
-            if error:
-                return jsonify({"error": error}), status
+            if flight:
+                if flight.get("trip_id") not in (None, "", trip_id):
+                    return jsonify(
+                        {
+                            "error": (
+                                "This flight is already assigned to another trip. "
+                                "Move it from its current trip before adding it here."
+                            )
+                        }
+                    ), 409
+                linked_elsewhere = any(
+                    other_trip.get("id") != trip_id
+                    and any(
+                        existing_item.get("linked_flight_id") == flight.get("id")
+                        for existing_item in other_trip.get("items", [])
+                    )
+                    for other_trip in store.get("trips", [])
+                )
+                if linked_elsewhere:
+                    return jsonify(
+                        {"error": "This flight is already listed in another trip's itinerary."}
+                    ), 409
+                if any(
+                    existing_item.get("linked_flight_id") == flight.get("id")
+                    for existing_item in trip.get("items", [])
+                ):
+                    return jsonify(
+                        {"error": "This flight is already listed in this itinerary."}
+                    ), 409
+                flight["trip_id"] = trip_id
+                if item.get("cc"):
+                    flight["cc"] = item["cc"]
+            else:
+                flight, error, status = _create_tracked_flight(
+                    store,
+                    owner,
+                    item["flight_number"],
+                    item["flight_date"],
+                    item.get("cc"),
+                    trip_id,
+                )
+                if error:
+                    return jsonify({"error": error}), status
             item["linked_flight_id"] = flight["id"]
         item["id"] = uuid.uuid4().hex
         trip.setdefault("items", []).append(item)
@@ -1568,7 +1615,7 @@ def _create_tracked_flight(store, owner, ident, date_str, cc, trip_id=None):
         and flight.get("owner") == owner
         for flight in store["flights"]
     ):
-        return None, "That flight is already tracked", 409
+        return None, DUPLICATE_FLIGHT_MESSAGE, 409
     if trip_id and not _trip_owned(store, trip_id, owner):
         return None, "Trip not found", 404
 
@@ -1640,7 +1687,7 @@ def _update_tracked_flight(store, flight, ident, date_str, cc):
         and entry.get("owner") == owner
         for entry in store["flights"]
     ):
-        return "That flight is already tracked", 409
+        return DUPLICATE_FLIGHT_MESSAGE, 409
 
     changed = (flight["ident"], flight["date"]) != (ident, date_str)
     flight["ident"] = ident

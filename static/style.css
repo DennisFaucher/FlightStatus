@@ -182,7 +182,7 @@ main {
   flex-wrap: wrap;
 }
 .trip-actions button { font-size: 0.82rem; }
-.trip-notes-preview, .trip-no-flights { color: var(--muted); font-size: 0.9rem; }
+.trip-notes-preview { color: var(--muted); font-size: 0.9rem; }
 .trip-items, .trip-flights { margin-top: 1rem; }
 .trip-items > h3, .trip-flights > h3 {
   display: flex;
@@ -225,6 +225,7 @@ main {
 .flight-itinerary-times .endpoint .big-time { font-size: 1.25rem; }
 .flight-itinerary-times .endpoint .sched { font-size: 0.74rem; }
 .flight-itinerary-times .endpoint .meta { font-size: 0.78rem; }
+.itinerary-flight-foot { margin-top: 0.55rem; padding-top: 0.5rem; }
 .amtrak-live-status {
   display: flex;
   flex-direction: column;
