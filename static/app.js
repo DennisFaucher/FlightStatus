@@ -297,7 +297,8 @@ function flightEditFormHtml(flight) {
 }
 
 function formatItemValue(value) {
-  return String(value || '').replace('T', ' ');
+  const text = String(value || '');
+  return text.replace(/^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}.*)$/, '$1 $2');
 }
 
 function itemSummary(item) {
@@ -309,20 +310,41 @@ function itemSummary(item) {
   return `<div class="item-summary">${details || '<span class="muted">Details not added</span>'}</div>`;
 }
 
-function amtrakEventHtml(label, event) {
+function amtrakEventHtml(label, event, suppressOnTime = false) {
   if (!event) return '';
   const time = event.time
     ? `${event.time_type === 'ACTUAL' ? 'Actual' : 'Estimated'} ${fmtTime(event.time, event.time_zone)}`
     : '';
-  const scheduled = event.scheduled && event.scheduled !== event.time
+  const scheduled = event.scheduled
     ? ` · scheduled ${fmtTime(event.scheduled, event.time_zone)}` : '';
-  const note = event.message || event.status || '';
+  let note = event.message || event.status || '';
+  if (suppressOnTime && /^on\s*time$/i.test(note)) note = '';
   return `<div class="amtrak-event">
     <span>${esc(label)}</span>
     <strong>${esc(time || note || 'Time unavailable')}</strong>
     ${scheduled ? `<span>${esc(scheduled)}</span>` : ''}
     ${note && time ? `<span>${esc(note)}</span>` : ''}
   </div>`;
+}
+
+function amtrakArrivalConfirmed(status) {
+  if (!status.arrived) return false;
+  const arrival = status.arrival || {};
+  if (String(arrival.time_type || '').toUpperCase() === 'ACTUAL') return true;
+  if ((arrival.status || '').toLowerCase().includes('arriv')) return true;
+  const arrivedAt = String(status.summary || '').match(/\bARRIVED\s+AT\s+([A-Z0-9]+)\b/i);
+  const destinationCode = (status.destination || {}).code;
+  return !!(arrivedAt && destinationCode
+    && arrivedAt[1].toUpperCase() === destinationCode.toUpperCase());
+}
+
+function amtrakSummaryDelay(summary) {
+  const match = String(summary || '').match(
+    /\b(\d+)\s*MIN(?:UTE)?S?\s+(EARLY|LATE)\b/i
+  );
+  if (!match) return null;
+  const minutes = Number(match[1]);
+  return match[2].toUpperCase() === 'EARLY' ? -minutes : minutes;
 }
 
 function amtrakStatusHtml(item, nowIso) {
@@ -344,25 +366,57 @@ function amtrakStatusHtml(item, nowIso) {
   }
 
   const cancelled = !!status.cancelled;
-  const delayed = status.status === 'Delayed';
-  const arrived = !!status.arrived;
+  const arrived = amtrakArrivalConfirmed(status);
+  const storedDelay = status.delay_minutes == null ? null : Number(status.delay_minutes);
+  const delay = storedDelay !== null && Number.isFinite(storedDelay) ? storedDelay : null;
+  const arrival = status.arrival || {};
+  const hasDestinationEstimate = !!(
+    arrival.time || arrival.status || arrival.message
+  );
+  const arrivalText = `${arrival.status || ''} ${arrival.message || ''}`.toLowerCase();
+  const arrivalReportsLate = /late|delay/.test(arrivalText);
+  const destinationOnTime = !arrived && !arrivalReportsLate && (
+    (arrivalText.includes('on time') && (delay === null || delay <= 0))
+    || (hasDestinationEstimate && delay === 0)
+  );
+  const delayed = !cancelled && !arrived && !destinationOnTime
+    && (status.status === 'Delayed' || arrivalReportsLate || (delay !== null && delay > 0));
   const badgeClass = cancelled ? 'bad' : delayed ? 'warn' : arrived ? 'done' : 'active';
+  const destinationName = status.destination?.name || 'destination';
+  let statusLabel = status.status || 'Status unavailable';
+  if (cancelled) statusLabel = 'Cancelled';
+  else if (arrived) statusLabel = 'Arrived';
+  else if (destinationOnTime) statusLabel = `On time to ${destinationName}`;
+  else if (delayed && delay !== null) statusLabel = `Delayed · ${delay} min late`;
+  const summaryDelay = status.summary_delay_minutes !== undefined
+    ? Number(status.summary_delay_minutes) : amtrakSummaryDelay(status.summary);
+  const sameSummaryAndArrivalDelay = summaryDelay !== null
+    && delay !== null && summaryDelay === delay;
+  const summaryNote = summaryDelay > 0 && destinationOnTime
+    ? `There was a ${summaryDelay}-minute delay, but we are back on schedule.`
+    : summaryDelay < 0 && destinationOnTime
+      ? `The train is ${Math.abs(summaryDelay)} minutes early and remains on schedule.`
+      : sameSummaryAndArrivalDelay
+        ? ''
+        : summaryDelay === null
+          ? (status.summary ? `Run summary: ${status.summary}` : '')
+          : `Run summary: ${Math.abs(summaryDelay)} min ${summaryDelay < 0 ? 'early' : 'late'}${status.current_location ? ` at ${status.current_location}` : ''}.`;
   const checked = status.checked_at ? `checked ${relative(status.checked_at, nowIso)}`
     : 'status time unknown';
   const current = status.current_location
     ? `<span>${status.current_location_source === 'stop_times' ? 'Last confirmed stop' : 'Last reported at'}
       <strong>${esc(status.current_location)}</strong></span>` : '';
   const route = status.route ? `<span>${esc(status.route)}</span>` : '';
-  const events = `${amtrakEventHtml('Departure', status.departure)}${amtrakEventHtml('Arrival', status.arrival)}`;
+  const events = `${amtrakEventHtml('Departure', status.departure, delayed)}${amtrakEventHtml('Arrival', status.arrival, delayed)}`;
   const error = item.amtrak_status_error
     ? `<span class="card-error">${esc(item.amtrak_status_error)}</span>` : '';
   return `<div class="amtrak-live-status">
     <div class="amtrak-status-head">
-      <span class="badge ${badgeClass}">${esc(status.status || 'Status unavailable')}</span>
+      <span class="badge ${badgeClass}">${esc(statusLabel || 'Status unavailable')}</span>
       ${route}${current}
       <span class="muted">${esc(checked)}</span>
     </div>
-    ${status.summary ? `<p class="amtrak-summary">${esc(status.summary)}</p>` : ''}
+    ${summaryNote ? `<p class="amtrak-summary">${esc(summaryNote)}</p>` : ''}
     <div class="amtrak-events">${events}</div>
     ${error}
     <span class="amtrak-attribution">Live status via <a href="https://api.sh/amtrak-api" target="_blank" rel="noopener noreferrer">API.SH</a></span>

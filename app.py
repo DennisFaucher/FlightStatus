@@ -667,6 +667,18 @@ def _amtrak_current_location(entry, stops):
     return str(reported_station), "last_known"
 
 
+def _amtrak_summary_delay(summary):
+    match = re.search(
+        r"\b(\d+)\s*MIN(?:UTE)?S?\s+(EARLY|LATE)\b",
+        str(summary or ""),
+        re.I,
+    )
+    if not match:
+        return None
+    minutes = int(match.group(1))
+    return -minutes if match.group(2).upper() == "EARLY" else minutes
+
+
 def _normalise_amtrak_status(item, payload, checked_at):
     trains = payload.get("trains") or []
     number = str(item.get("train_number") or "").strip().casefold()
@@ -739,7 +751,12 @@ def _normalise_amtrak_status(item, payload, checked_at):
     if delay is None:
         delay = (departure or {}).get("delay_minutes")
     summary = str(entry.get("summary") or "").strip()
+    summary_delay = _amtrak_summary_delay(summary)
     summary_lower = summary.lower()
+    arrival_status = " ".join(
+        str((arrival or {}).get(field) or "")
+        for field in ("status", "message")
+    ).lower()
     cancelled = "cancel" in summary_lower or any(
         "cancel" in str(
             (stop.get("arrival") or {}).get("status")
@@ -748,9 +765,16 @@ def _normalise_amtrak_status(item, payload, checked_at):
         ).lower()
         for stop in stops
     )
+    summary_arrival = re.search(r"\bARRIVED\s+AT\s+([A-Z0-9]+)\b", summary.upper())
+    arrival_status = str((arrival or {}).get("status") or "").lower()
     arrived = (
-        bool(arrival and str(arrival.get("time_type") or "").upper() == "ACTUAL")
-        or "arrived" in summary_lower
+        str((arrival or {}).get("time_type") or "").upper() == "ACTUAL"
+        or "arriv" in arrival_status
+        or bool(
+            summary_arrival
+            and destination_station.get("code")
+            and summary_arrival.group(1) == destination_station.get("code")
+        )
     )
     if cancelled:
         status = "Cancelled"
@@ -758,11 +782,17 @@ def _normalise_amtrak_status(item, payload, checked_at):
         status = "Arrived"
     elif delay is not None and delay >= 15:
         status = "Delayed"
+    elif "delay" in arrival_status or "late" in arrival_status:
+        status = "Delayed"
+    elif "on time" in arrival_status:
+        status = "On time"
+    elif delay is not None:
+        status = "On time"
+    elif summary_delay is not None:
+        status = "Delayed" if summary_delay >= 15 else "On time"
     elif "delay" in summary_lower or "late" in summary_lower:
         status = "Delayed"
     elif "on time" in summary_lower or "ontime" in summary_lower:
-        status = "On time"
-    elif delay is not None:
         status = "On time"
     else:
         status = "In progress"
@@ -780,6 +810,7 @@ def _normalise_amtrak_status(item, payload, checked_at):
         "route": train.get("route") or "",
         "status": status,
         "summary": summary,
+        "summary_delay_minutes": summary_delay,
         "origin": station_summary(origin_stop),
         "destination": station_summary(destination_stop),
         "current_location": current_location,
@@ -794,11 +825,39 @@ def _normalise_amtrak_status(item, payload, checked_at):
 
 
 def _amtrak_alert_snapshot(status):
+    status_category = status.get("status")
+    delay = status.get("delay_minutes")
+    # A small route-summary delay can coexist with stop-level "On Time" reports;
+    # don't email for a sub-15-minute variation.
+    if status_category == "Delayed" and delay is not None and 0 < delay < 15:
+        status_category = "On time"
     return {
-        "status": status.get("status"),
-        "delay_minutes": status.get("delay_minutes"),
+        "status": status_category,
+        "delay_minutes": delay,
+        "summary_delay_minutes": status.get("summary_delay_minutes"),
         "cancelled": bool(status.get("cancelled")),
     }
+
+
+def _amtrak_arrived_at_destination(status):
+    """Reject legacy false Arrived snapshots that refer to an intermediate stop."""
+    if not status.get("arrived"):
+        return False
+    arrival = status.get("arrival") or {}
+    if str(arrival.get("time_type") or "").upper() == "ACTUAL":
+        return True
+    if "arriv" in str(arrival.get("status") or "").lower():
+        return True
+    summary_arrival = re.search(
+        r"\bARRIVED\s+AT\s+([A-Z0-9]+)\b",
+        str(status.get("summary") or "").upper(),
+    )
+    destination_code = (status.get("destination") or {}).get("code")
+    return bool(
+        summary_arrival
+        and destination_code
+        and summary_arrival.group(1) == destination_code
+    )
 
 
 def _amtrak_alert_message(previous, current):
@@ -831,6 +890,16 @@ def _apply_amtrak_alerts(trip, item, status, now_ts):
     snapshot = _amtrak_alert_snapshot(status)
     previous = state.get("snapshot")
     if previous is None:
+        state["snapshot"] = snapshot
+        return True
+    if previous.get("status") == "Arrived" and not _amtrak_arrived_at_destination(status):
+        # Re-baseline false "Arrived" snapshots created when an older release
+        # treated arrival at any intermediate stop as arrival at the destination.
+        state["snapshot"] = snapshot
+        return True
+    if "summary_delay_minutes" not in previous:
+        # Re-baseline snapshots from the older model that mixed the train's
+        # run-level summary with the selected destination's arrival estimate.
         state["snapshot"] = snapshot
         return True
     message = _amtrak_alert_message(previous, snapshot)
@@ -881,10 +950,12 @@ def _apply_amtrak_alerts(trip, item, status, now_ts):
 def _refresh_amtrak_item(trip, item, now_ts, today, response_cache):
     if not _amtrak_item_runs_today(item, today):
         return False
-    if (
-        item.get("amtrak_status", {}).get("arrived")
-        or item.get("amtrak_status", {}).get("cancelled")
-    ):
+    old_status = item.get("amtrak_status") or {}
+    if old_status.get("arrived") and not _amtrak_arrived_at_destination(old_status):
+        # Correct old snapshots where "ARRIVED AT [intermediate stop]" was
+        # incorrectly treated as arrival at the user's selected destination.
+        item["amtrak_status_next_fetch_ts"] = 0
+    elif _amtrak_arrived_at_destination(old_status) or old_status.get("cancelled"):
         return False
     if now_ts < float(item.get("amtrak_status_next_fetch_ts") or 0):
         return False
