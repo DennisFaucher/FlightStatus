@@ -621,6 +621,52 @@ def _normalise_amtrak_event(event, time_zone=None):
     }
 
 
+def _amtrak_current_location(entry, stops):
+    current = entry.get("last_known_location") or {}
+    reported_station = current.get("station") or current.get("name") or ""
+    if isinstance(reported_station, dict):
+        reported_station = (
+            reported_station.get("facility")
+            or reported_station.get("name")
+            or reported_station.get("code")
+            or ""
+        )
+    reported_index = max(
+        (
+            index for index, stop in enumerate(stops)
+            if _amtrak_stop_matches(
+                reported_station, stop.get("station") or {}
+            )
+        ),
+        default=-1,
+    )
+
+    actual_index = -1
+    for index, stop in enumerate(stops):
+        for event_name in ("arrival", "departure"):
+            event = stop.get(event_name) or {}
+            event_status = str(event.get("status") or "").lower()
+            if (
+                str(event.get("time_type") or "").upper() == "ACTUAL"
+                or "arriv" in event_status
+                or "depart" in event_status
+            ):
+                actual_index = index
+                break
+
+    if actual_index > reported_index:
+        station = stops[actual_index].get("station") or {}
+        location = (
+            station.get("facility")
+            or station.get("name")
+            or station.get("code")
+            or ""
+        )
+        if location:
+            return location, "stop_times"
+    return str(reported_station), "last_known"
+
+
 def _normalise_amtrak_status(item, payload, checked_at):
     trains = payload.get("trains") or []
     number = str(item.get("train_number") or "").strip().casefold()
@@ -728,8 +774,7 @@ def _normalise_amtrak_status(item, payload, checked_at):
             "code": station.get("code") or "",
         }
 
-    current = entry.get("last_known_location") or {}
-    current_location = current.get("station") or current.get("name") or ""
+    current_location, current_location_source = _amtrak_current_location(entry, stops)
     return {
         "train_number": str(train.get("number") or item.get("train_number") or ""),
         "route": train.get("route") or "",
@@ -738,6 +783,7 @@ def _normalise_amtrak_status(item, payload, checked_at):
         "origin": station_summary(origin_stop),
         "destination": station_summary(destination_stop),
         "current_location": current_location,
+        "current_location_source": current_location_source,
         "departure": departure,
         "arrival": arrival,
         "delay_minutes": delay,

@@ -350,7 +350,8 @@ function amtrakStatusHtml(item, nowIso) {
   const checked = status.checked_at ? `checked ${relative(status.checked_at, nowIso)}`
     : 'status time unknown';
   const current = status.current_location
-    ? `<span>Last reported at <strong>${esc(status.current_location)}</strong></span>` : '';
+    ? `<span>${status.current_location_source === 'stop_times' ? 'Last confirmed stop' : 'Last reported at'}
+      <strong>${esc(status.current_location)}</strong></span>` : '';
   const route = status.route ? `<span>${esc(status.route)}</span>` : '';
   const events = `${amtrakEventHtml('Departure', status.departure)}${amtrakEventHtml('Arrival', status.arrival)}`;
   const error = item.amtrak_status_error
