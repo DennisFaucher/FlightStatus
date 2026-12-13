@@ -3,3 +3,5 @@ data/
 .users
 __pycache__/
 *.pyc
+.fcm-service-account.json
+.backup-pre-mobile/

@@ -9,6 +9,7 @@ services:
       - ./data:/data
       - ./.users:/app/.users:ro
       - ./.env:/app/.env:ro
+      - ./.fcm-service-account.json:/app/.fcm-service-account.json:ro
     environment:
       - TZ=America/New_York
       - DATA_DIR=/data

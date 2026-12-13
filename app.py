@@ -39,6 +39,7 @@ from flask import (
 import alerts
 import checkin
 import mailer
+import mobile
 import providers
 
 logging.basicConfig(
@@ -907,14 +908,6 @@ def _apply_amtrak_alerts(trip, item, status, now_ts):
     if not message or now_ts < _alert_backoff(state, now_ts):
         return False
 
-    owner_flight = {"owner": trip.get("owner")}
-    recipient = _mail_ready(owner_flight)
-    if not recipient:
-        state["snapshot"] = snapshot
-        state["fail_count"] = 0
-        state.pop("retry_at", None)
-        return True
-
     train_number = item.get("train_number") or ""
     route = status.get("route") or ""
     subject = f"[Travel Planner] Amtrak {train_number}: {status.get('status') or 'Status update'}"
@@ -925,6 +918,26 @@ def _apply_amtrak_alerts(trip, item, status, now_ts):
         bullets.append(f"Last reported at: {status['current_location']}")
     if status.get("delay_minutes") is not None:
         bullets.append(f"Estimated arrival delay: {status['delay_minutes']} minutes")
+
+    def _push():
+        if trip.get("owner"):
+            mobile.send_push(
+                trip["owner"],
+                subject.replace("[Travel Planner] ", ""),
+                "\n".join(bullets),
+                {"trip_id": trip.get("id"), "item_id": item.get("id")},
+            )
+
+    owner_flight = {"owner": trip.get("owner")}
+    recipient = _mail_ready(owner_flight)
+    if not recipient:
+        # Email isn't set up for this user; push still goes out.
+        _push()
+        state["snapshot"] = snapshot
+        state["fail_count"] = 0
+        state.pop("retry_at", None)
+        return True
+
     footer = (
         f"Service date: {_amtrak_item_service_date(item)}. "
         "Live status supplied by API.SH."
@@ -942,6 +955,7 @@ def _apply_amtrak_alerts(trip, item, status, now_ts):
         _record_failure(state, now_ts)
         return True
 
+    _push()
     state["snapshot"] = snapshot
     state["fail_count"] = 0
     state.pop("retry_at", None)
@@ -1071,7 +1085,32 @@ def _mail_ready(flight):
     return resolve_recipient(flight)
 
 
-def _send_alert(flight, rendered):
+def _send_alert(flight, rendered, push=None):
+    """Email an alert and push it to the owner's phones.
+
+    `push` optionally overrides the push content: {"title", "body", "kind", "url"}.
+    """
+    result = _send_email_alert(flight, rendered)
+    # Push once per alert: on "retry" the email will be re-attempted and we would
+    # otherwise push a duplicate each time. Push is best-effort and never raises.
+    if result != "retry" and not flight.get("alerts_disabled") and flight.get("owner"):
+        subject, text, _html = rendered
+        push = push or {}
+        mobile.send_push(
+            flight["owner"],
+            push.get("title") or subject.replace("[Travel Planner] ", "", 1),
+            push.get("body") or text,
+            {
+                "flight_id": flight.get("id"),
+                "trip_id": flight.get("trip_id"),
+                "kind": push.get("kind"),
+                "url": push.get("url"),
+            },
+        )
+    return result
+
+
+def _send_email_alert(flight, rendered):
     subject, text, html_body = rendered
     recipient = _mail_ready(flight)
     if not recipient:
@@ -1165,7 +1204,20 @@ def _apply_checkin_reminder(flight, data, state, now_ts):
 
     opens_at = datetime.fromtimestamp(opens_ts, timezone.utc).isoformat()
     rendered = alerts.render_checkin_reminder(flight, data, rule, opens_at)
-    result = _send_alert(flight, rendered)
+    ident = alerts._ident(data, flight.get("ident"))
+    dep_s, arr_s = alerts.route(data)
+    route_txt = f" ({dep_s} → {arr_s})" if dep_s and arr_s else ""
+    dep_local = alerts._fmt_time(dep_value, alerts._tz_of(data, "origin"))
+    push = {
+        "title": f"Check in now: {ident}",
+        "body": (
+            f"{rule.carrier_name} online check-in for {ident}{route_txt} should be open. "
+            f"Departs {dep_local}."
+        ),
+        "kind": "checkin",
+        "url": rule.url if str(rule.url or "").startswith("https://") else "",
+    }
+    result = _send_alert(flight, rendered, push)
     if result in ("sent", "skip"):
         state["checkin_reminder_for"] = reminder_for
         state["fail_count"] = 0
@@ -1228,8 +1280,24 @@ def load_users():
     return users
 
 
+def _bearer_token():
+    header = request.headers.get("Authorization", "")
+    if header[:7].lower() == "bearer ":
+        return header[7:].strip()
+    return None
+
+
 def current_user():
-    return session.get("user")
+    user = session.get("user")
+    if user:
+        return user
+    token = _bearer_token()
+    if token:
+        user = mobile.verify_token(token)
+        # A token must stop working once its account is removed from .users.
+        if user and user in load_users():
+            return user
+    return None
 
 
 def login_required(view):
@@ -1263,6 +1331,94 @@ def login():
 def logout():
     session.clear()
     return redirect(url_for("login"))
+
+
+# --------------------------------------------------------------------------- #
+# Mobile API: bearer tokens and FCM device registration
+# --------------------------------------------------------------------------- #
+_LOGIN_WINDOW = 900
+_LOGIN_MAX_FAILURES = 8
+_login_failures = {}
+_login_lock = threading.Lock()
+
+
+def _client_ip():
+    # Behind Cloudflare the real client is in CF-Connecting-IP.
+    return (
+        request.headers.get("CF-Connecting-IP")
+        or (request.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
+        or request.remote_addr
+        or "?"
+    )
+
+
+def _login_blocked(keys, now):
+    with _login_lock:
+        for key in keys:
+            hits = [t for t in _login_failures.get(key, []) if now - t < _LOGIN_WINDOW]
+            _login_failures[key] = hits
+            if len(hits) >= _LOGIN_MAX_FAILURES:
+                return True
+    return False
+
+
+def _login_failed(keys, now):
+    with _login_lock:
+        for key in keys:
+            _login_failures.setdefault(key, []).append(now)
+        if len(_login_failures) > 5000:  # keep memory bounded
+            for key in [k for k, v in _login_failures.items() if not v or now - v[-1] > _LOGIN_WINDOW]:
+                _login_failures.pop(key, None)
+
+
+@app.route("/api/token", methods=["POST"])
+def api_token_issue():
+    body = request.get_json(silent=True) or {}
+    username = str(body.get("username") or "").strip()
+    password = str(body.get("password") or "")
+    device = str(body.get("device") or "")
+    now = time.time()
+    keys = (f"ip:{_client_ip()}", f"user:{username.lower()}")
+    if _login_blocked(keys, now):
+        return jsonify({"error": "too many attempts, try again later"}), 429
+    account = load_users().get(username)
+    if account and secrets.compare_digest(
+        account["password"].encode("utf-8"), password.encode("utf-8")
+    ):
+        token = mobile.issue_token(username, device)
+        return jsonify({"token": token, "user": username})
+    _login_failed(keys, now)
+    return jsonify({"error": "invalid username or password"}), 401
+
+
+@app.route("/api/token", methods=["DELETE"])
+@login_required
+def api_token_revoke():
+    token = _bearer_token()
+    if token:
+        mobile.revoke_token(token)
+    return jsonify({"ok": True})
+
+
+@app.route("/api/devices", methods=["POST"])
+@login_required
+def api_device_register():
+    body = request.get_json(silent=True) or {}
+    fcm_token = str(body.get("fcm_token") or "").strip()
+    if not fcm_token or len(fcm_token) > 4096:
+        return jsonify({"error": "fcm_token required"}), 400
+    mobile.register_device(current_user(), fcm_token, str(body.get("name") or ""))
+    return jsonify({"ok": True, "push_configured": mobile.configured()})
+
+
+@app.route("/api/devices", methods=["DELETE"])
+@login_required
+def api_device_unregister():
+    body = request.get_json(silent=True) or {}
+    fcm_token = str(body.get("fcm_token") or "").strip()
+    if fcm_token:
+        mobile.unregister_device(current_user(), fcm_token)
+    return jsonify({"ok": True})
 
 
 # --------------------------------------------------------------------------- #
