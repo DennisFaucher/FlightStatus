@@ -65,6 +65,7 @@ def airport_info(code):
         "code": code or None,
         "name": None,
         "city": None,
+        "country": None,
         "timezone": None,
         "iata": None,
         "icao": None,
@@ -75,6 +76,7 @@ def airport_info(code):
     if rec:
         result["name"] = rec.get("name")
         result["city"] = rec.get("city")
+        result["country"] = rec.get("country") or rec.get("country_code")
         result["timezone"] = rec.get("tz")
         result["iata"] = rec.get("iata")
         result["icao"] = rec.get("icao")
@@ -97,6 +99,8 @@ def _airport_ref(ref):
         info["name"] = ref["name"]
     if ref.get("city"):
         info["city"] = ref["city"]
+    if ref.get("country") or ref.get("country_code"):
+        info["country"] = ref.get("country") or ref.get("country_code")
     if ref.get("timezone"):
         info["timezone"] = ref["timezone"]
     if ref.get("code_iata"):
@@ -139,6 +143,9 @@ def _empty_flight(source):
         "aircraft_type": None,
         "registration": None,
         "airline": None,
+        "operator": None,
+        "operator_iata": None,
+        "operator_icao": None,
         "origin": airport_info(None),
         "destination": airport_info(None),
         "scheduled_out": None,
@@ -224,6 +231,9 @@ def _map_fa_flight(fl):
     out["fa_flight_id"] = fl.get("fa_flight_id")
     out["aircraft_type"] = fl.get("aircraft_type")
     out["registration"] = fl.get("registration")
+    out["operator"] = fl.get("operator")
+    out["operator_iata"] = fl.get("operator_iata")
+    out["operator_icao"] = fl.get("operator") or fl.get("operator_icao")
     out["origin"] = _airport_ref(fl.get("origin"))
     out["destination"] = _airport_ref(fl.get("destination"))
     for field in (
@@ -260,6 +270,9 @@ def _map_schedule(s):
     out["ident_iata"] = s.get("ident_iata")
     out["fa_flight_id"] = s.get("fa_flight_id")
     out["aircraft_type"] = s.get("aircraft_type")
+    out["operator"] = s.get("operator")
+    out["operator_iata"] = s.get("operator_iata")
+    out["operator_icao"] = s.get("operator") or s.get("operator_icao")
     out["origin"] = airport_info(s.get("origin") or s.get("origin_icao") or s.get("origin_iata"))
     out["destination"] = airport_info(
         s.get("destination") or s.get("destination_icao") or s.get("destination_iata")
@@ -412,6 +425,9 @@ def _map_airframes(f):
     out["aircraft_type"] = airframe.get("icaoType")
     airline = f.get("airline") or {}
     out["airline"] = airline.get("name")
+    out["operator"] = airline.get("icao")
+    out["operator_iata"] = airline.get("iata")
+    out["operator_icao"] = airline.get("icao")
     out["origin"] = airport_info(f.get("departingAirport"))
     out["destination"] = airport_info(f.get("destinationAirport"))
     out["scheduled_out"] = f.get("departureTimeScheduled")

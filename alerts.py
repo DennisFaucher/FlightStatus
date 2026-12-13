@@ -10,6 +10,8 @@ import re
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
+import checkin
+
 # (field, human label, side)
 TIME_FIELDS = (
     ("scheduled_out", "Scheduled departure", "origin"),
@@ -410,6 +412,48 @@ def render_reminder(flight, data, dep_value, now_ts):
         flight,
     )
     return subject, text, html_body
+
+
+def render_checkin_reminder(flight, data, rule, opens_at):
+    ident = _ident(data, flight.get("ident"))
+    dep, arr = route(data)
+    route_txt = f"{dep} → {arr}" if dep and arr else ""
+    dep_value = data.get("scheduled_out") or data.get("estimated_out")
+    dep_local = _fmt_time(dep_value, _tz_of(data, "origin"))
+    opens_local = _fmt_time(opens_at, _tz_of(data, "origin"))
+    window = f"{checkin.format_window(rule.hours_before)} before departure"
+    subject = f"[Travel Planner] Check-in opens: {ident}"
+    note = f"\n\n{rule.note}" if rule.note else ""
+    link = f"\nCheck in: {rule.url}" if rule.url else ""
+    text = (
+        f"Online check-in for {ident}{f' ({route_txt})' if route_txt else ''} "
+        f"is expected to be available now.\n\n"
+        f"{rule.carrier_name}'s standard window is {window}. "
+        f"Opening time: {opens_local}.\n"
+        f"Scheduled departure: {dep_local}.{note}\n\n"
+        f"Check-in availability can vary by booking, airport, or required "
+        f"document checks. Confirm with the operating airline.{link}"
+    )
+
+    esc = html.escape
+    note_html = f"<p>{esc(rule.note)}</p>" if rule.note else ""
+    link_html = (
+        f'<p><a href="{esc(rule.url, quote=True)}">Open {esc(rule.carrier_name)} '
+        f'check-in</a></p>'
+        if rule.url else ""
+    )
+    route_html = f" ({esc(route_txt)})" if route_txt else ""
+    inner = (
+        f"<p>Online check-in for <strong>{esc(ident)}</strong>{route_html} "
+        "is expected to be available now.</p>"
+        f"<p>{esc(rule.carrier_name)}'s standard window is {esc(window)}. "
+        f"Opening time: {esc(opens_local)}.<br>"
+        f"Scheduled departure: {esc(dep_local)}.</p>"
+        f"{note_html}{link_html}"
+        "<p>Availability can vary by booking, airport, or required document "
+        "checks. Confirm with the operating airline.</p>"
+    )
+    return subject, text, _shell(subject, inner)
 
 
 def _humanize_minutes(minutes):

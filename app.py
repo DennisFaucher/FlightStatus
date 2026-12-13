@@ -37,6 +37,7 @@ from flask import (
 )
 
 import alerts
+import checkin
 import mailer
 import providers
 
@@ -1136,7 +1137,44 @@ def _apply_alerts(flight, now_ts):
 
     if _apply_reminder(flight, data, state, now_ts):
         changed = True
+    if _apply_checkin_reminder(flight, data, state, now_ts):
+        changed = True
     return changed
+
+
+def _apply_checkin_reminder(flight, data, state, now_ts):
+    """Email once when the operating carrier's standard check-in window opens."""
+    if (
+        flight.get("final")
+        or data.get("actual_out")
+        or data.get("cancelled")
+    ):
+        return False
+    dep_value = data.get("scheduled_out") or data.get("estimated_out")
+    dep_ts = _parse_ts(dep_value)
+    if not dep_value or dep_ts is None or now_ts >= dep_ts:
+        return False
+
+    rule = checkin.policy_for(data, flight.get("ident"))
+    reminder_for = f"{dep_value}:{rule.carrier_code}:{rule.hours_before}"
+    if state.get("checkin_reminder_for") == reminder_for:
+        return False
+    opens_ts = dep_ts - rule.hours_before * 3600
+    if now_ts < opens_ts or now_ts < _alert_backoff(state, now_ts):
+        return False
+
+    opens_at = datetime.fromtimestamp(opens_ts, timezone.utc).isoformat()
+    rendered = alerts.render_checkin_reminder(flight, data, rule, opens_at)
+    result = _send_alert(flight, rendered)
+    if result in ("sent", "skip"):
+        state["checkin_reminder_for"] = reminder_for
+        state["fail_count"] = 0
+        state.pop("retry_at", None)
+        return True
+    if result == "retry":
+        _record_failure(state, now_ts)
+        return True
+    return False
 
 
 def _apply_reminder(flight, data, state, now_ts):

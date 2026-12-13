@@ -39,6 +39,8 @@ the free monthly credit.
 - **Email alerts** — sent when a flight's status changes, when its
   gate/terminal changes, and a "leaving soon" reminder before departure.
   Each flight's alerts go to the person who added it.
+- **Check-in reminders** — an email when a supported airline's standard online
+  check-in window opens, with a direct check-in link. No additional API is used.
 - **CC emails** — optional comma-separated addresses to CC on every alert for a flight.
 - **Multi-user** — a simple file-based login; every tracked flight records its
   owner.
@@ -181,6 +183,26 @@ For Gmail, create an [App Password](https://myaccount.google.com/apppasswords)
 (requires 2-Step Verification); the spaces Google shows between the groups are
 ignored.
 
+## Flight check-in reminders
+
+When email is configured, the app sends one reminder based on the operating
+airline's published online check-in window. It uses the scheduled departure
+time and does not make extra provider calls. For codeshares, the operating
+carrier is used when the flight provider supplies it.
+
+The built-in table covers major U.S., Canadian, UK and European airlines.
+Examples include 24 hours for most U.S./Canadian carriers and British Airways,
+30 hours for Lufthansa, 47 hours for Austrian, 24 hours for SWISS, 30 days for
+easyJet, 28 days for Jet2, and 72 hours for Ryanair's standard no-reserved-seat
+check-in. Some windows depend on route, seat selection or booking details; the
+table uses the usual/default case and calls out known exceptions in the email.
+Unknown carriers use a 24-hour reminder. The email links to the airline and
+cautions that only the airline can confirm a particular booking is eligible to
+check in.
+
+The carrier windows and links are maintained in `checkin.py` from official
+airline guidance. Airline policies can change; update that table when needed.
+
 ## AeroAPI usage
 
 The personal AeroAPI plan includes a $5/month credit and a limit of 10 queries
@@ -234,6 +256,7 @@ ceiling. The app does not query future or past service dates.
 ```
 app.py             Flask app: auth, storage, refresh worker, API, alerts wiring
 providers.py       Data sources (AeroAPI, airframes.io + Transitland) and normalisation
+checkin.py         Airline check-in reminder windows and links
 alerts.py          Change detection and email rendering
 mailer.py          SMTP sending
 templates/         index.html, login.html

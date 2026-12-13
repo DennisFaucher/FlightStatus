@@ -5,7 +5,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY app.py providers.py alerts.py mailer.py ./
+COPY app.py providers.py alerts.py mailer.py checkin.py ./
 COPY templates ./templates
 COPY static ./static
 
